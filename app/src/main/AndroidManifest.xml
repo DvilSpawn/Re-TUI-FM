@@ -76,5 +76,7 @@
             android:name=".OperationService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <!-- Lets Android and adb measure release builds (startup profiles, simpleperf); no data access. -->
+        <profileable android:shell="true" />
     </application>
 </manifest>
