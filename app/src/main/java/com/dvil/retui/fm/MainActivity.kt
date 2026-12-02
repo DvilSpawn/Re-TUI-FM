@@ -3362,8 +3362,11 @@ open class MainActivity : Activity() {
             BitmapFactory.decodeFile(file.absolutePath, bounds)
             if (bounds.outWidth > 0) dimensions = arrayOf("${bounds.outWidth}x${bounds.outHeight}")
         }
-        val scrim = showPreviewWindow(file.name, stage, previewDetails(file, *dimensions), "$ tap the preview to open with…", listOf(
-            "OPEN WITH" to { dismissQuickPreview(); openFile(file, contentUri) },
+        val apk = file.extension.equals("apk", ignoreCase = true)
+        if (apk) apkSummary(file)?.let { dimensions = arrayOf(it) }
+        val scrim = showPreviewWindow(file.name, stage, previewDetails(file, *dimensions),
+            if (apk) "$ tap the preview to install…" else "$ tap the preview to open with…", listOf(
+            (if (apk) "INSTALL" else "OPEN WITH") to { dismissQuickPreview(); openFile(file, contentUri) },
             "SHARE" to { dismissQuickPreview(); shareFile(file) },
             "CLOSE" to { dismissQuickPreview() }
         )) ?: return
@@ -3469,6 +3472,20 @@ open class MainActivity : Activity() {
         PREVIEW_STRING.findAll(line).forEach { color(it.range.first, it.range.last + 1, stringColor) }
         PREVIEW_JSON_KEY.find(line)?.let { color(it.groups[1]!!.range.first, it.groups[1]!!.range.last + 1, keyColor) }
             ?: PREVIEW_KEY.find(line)?.let { color(it.groups[1]!!.range.first, it.groups[1]!!.range.last + 1, keyColor) }
+    }
+
+    /** "Name 1.2.3" read from an APK that is not installed; null when Android cannot parse it. */
+    private fun apkSummary(file: File): String? = try {
+        @Suppress("DEPRECATION")
+        packageManager.getPackageArchiveInfo(file.absolutePath, 0)?.let { info ->
+            info.applicationInfo?.let { app ->
+                app.sourceDir = file.absolutePath
+                app.publicSourceDir = file.absolutePath
+                listOfNotNull(app.loadLabel(packageManager).toString(), info.versionName).joinToString(" ")
+            }
+        }
+    } catch (_: Exception) {
+        null
     }
 
     private fun dismissQuickPreview() {
@@ -7375,7 +7392,8 @@ open class MainActivity : Activity() {
         private val PREVIEW_KEY = Regex("^\\s*([A-Za-z_][\\w.\\-]*)\\s*[=:]")
         private const val ARCHIVE_PREVIEW_MAX_BYTES = 64L * 1024 * 1024
         private val QUICK_PREVIEW_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "avif") +
-            setOf("mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v", "mp3", "wav", "flac", "m4a", "ogg", "opus", "aac", "pdf")
+            setOf("mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v", "mp3", "wav", "flac", "m4a", "ogg", "opus", "aac", "pdf") +
+            setOf("apk")
         private val ARCHIVE_EXTENSIONS = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "jar")
         private val DIRECTORY_TYPE_TOKENS = setOf("dir", "dirs", "directory", "directories", "folder", "folders")
         private val SEARCH_TYPE_TOKENS = setOf(
