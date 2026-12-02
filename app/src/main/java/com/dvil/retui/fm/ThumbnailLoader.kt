@@ -60,7 +60,23 @@ internal object ThumbnailLoader {
         }
         if (extension in AUDIO_EXTENSIONS) return audioArtwork(file)
         if (extension == "pdf") return pdfFirstPage(file, sizePx)
+        if (extension == "apk") return apkIcon(context, file, sizePx)
         return null
+    }
+
+    /** The app icon an APK would install with, read from the archive without installing it. */
+    private fun apkIcon(context: Context, file: File, sizePx: Int): Bitmap? {
+        val packageManager = context.packageManager
+        val info = packageManager.getPackageArchiveInfo(file.absolutePath, 0)?.applicationInfo ?: return null
+        info.sourceDir = file.absolutePath
+        info.publicSourceDir = file.absolutePath
+        val icon = info.loadIcon(packageManager) ?: return null
+        val side = minOf(sizePx, 512)
+        val bitmap = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bitmap)
+        icon.setBounds(0, 0, side, side)
+        icon.draw(canvas)
+        return bitmap
     }
 
     private fun decodeSampled(file: File, sizePx: Int): Bitmap? {
