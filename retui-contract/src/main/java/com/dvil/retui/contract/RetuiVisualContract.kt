@@ -35,6 +35,29 @@ object RetuiVisualContract {
     const val SELECTION_BG = "selection_bg"
     const val SELECTION_TEXT = "selection_text"
 
+    /** Optional terminal UI roles; companions fall back to their own derivation when a key is absent. */
+    const val ACCENT = "accent"
+    const val TEXT_DIM = "text_dim"
+    const val TITLE_BG = "title_bg"
+    const val TITLE_TEXT = "title_text"
+    const val CURSOR_BG = "cursor_bg"
+    const val CURSOR_TEXT = "cursor_text"
+    const val STATUS_BG = "status_bg"
+    const val STATUS_TEXT = "status_text"
+    const val PROMPT_TEXT = "prompt_text"
+    const val TYPE_FOLDER = "type_folder"
+    const val TYPE_CODE = "type_code"
+    const val TYPE_DOC = "type_doc"
+    const val TYPE_IMAGE = "type_image"
+    const val TYPE_ARCHIVE = "type_archive"
+    const val TYPE_MEDIA = "type_media"
+    const val TYPE_APK = "type_apk"
+    const val TYPE_OTHER = "type_other"
+    val ROLE_KEYS = arrayOf(
+        ACCENT, TEXT_DIM, TITLE_BG, TITLE_TEXT, CURSOR_BG, CURSOR_TEXT, STATUS_BG, STATUS_TEXT, PROMPT_TEXT,
+        TYPE_FOLDER, TYPE_CODE, TYPE_DOC, TYPE_IMAGE, TYPE_ARCHIVE, TYPE_MEDIA, TYPE_APK, TYPE_OTHER
+    )
+
     const val TOP_MARGIN = "top_margin"
     const val INPUT_FONT_SIZE = "input_font_size"
     const val HEADER_TEXT_SIZE = "header_text_size"
@@ -89,6 +112,7 @@ object RetuiVisualContract {
         HEADER_BG, HEADER_TEXT, BUTTON_BG, BUTTON_TEXT, BUTTON_BORDER,
         INPUT_BG, INPUT_TEXT, OUTPUT_BG, OUTPUT_TEXT, OUTPUT_BORDER,
         DIRECTORY_TEXT, SELECTION_BG, SELECTION_TEXT,
+        *ROLE_KEYS,
         TOP_MARGIN, INPUT_FONT_SIZE, HEADER_TEXT_SIZE, BODY_TEXT_SIZE, OUTPUT_HEADER_TEXT_SIZE,
         DISPLAY_MARGIN_TOP, DISPLAY_MARGIN_BOTTOM,
         MODULE_CORNER_RADIUS, HEADER_CORNER_RADIUS, OUTPUT_CORNER_RADIUS,
