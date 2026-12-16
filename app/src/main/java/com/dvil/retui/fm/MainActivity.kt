@@ -5795,10 +5795,12 @@ open class MainActivity : Activity() {
             refreshThemeUi()
             showTypeColorMenu()
         }
+        val swatches = HashMap<Int, Int>()
         FileKind.values().forEach { kind ->
             val key = PREF_TYPE_COLOR_PREFIX + kind.name
             val custom = prefs.contains(key)
             val current = if (custom) prefs.getInt(key, fileTextColor) else themeTypeColor(kind) ?: fileTextColor
+            swatches[items.size] = if (mono) fileTextColor else current
             val value = if (custom) colorHex(current) else "theme"
             items += "${kind.label}: $value" to {
                 showThemeColorEditor(ThemeColorBinding(kind.label, key, { current }) { color ->
@@ -5811,7 +5813,7 @@ open class MainActivity : Activity() {
             refreshThemeUi()
             showTypeColorMenu()
         }
-        showActionMenu("File type colors", items)
+        showActionMenu("File type colors", items, swatches)
     }
 
     private fun showThemeColorEditor(binding: ThemeColorBinding, saveAsThemeOverride: Boolean = true) {
@@ -6177,7 +6179,8 @@ open class MainActivity : Activity() {
         )
     }
 
-    private fun showActionMenu(title: String, items: List<Pair<String, () -> Unit>>) {
+    /** [swatches] puts a small colour square before an item's text, by item index. */
+    private fun showActionMenu(title: String, items: List<Pair<String, () -> Unit>>, swatches: Map<Int, Int> = emptyMap()) {
         if (items.isEmpty()) {
             showOutput(title, "No actions available")
             return
@@ -6186,7 +6189,8 @@ open class MainActivity : Activity() {
         panel.tag = if (title in setOf("Places", "File", "Command", "Options", "Sort order", "Menus")) "menu" else "popupmenu"
 
         lateinit var dialog: PaneDialog
-        for ((text, action) in items) {
+        for ((index, item) in items.withIndex()) {
+            val (text, action) = item
             val row = label(text, max(11, outputTextSizeSp - 1), true)
             row.setSingleLine(false)
             row.maxLines = 2
@@ -6201,7 +6205,21 @@ open class MainActivity : Activity() {
             }
             val params = LinearLayout.LayoutParams(-1, dp(48))
             params.topMargin = dp(4)
-            panel.addView(row, params)
+            val swatch = swatches[index]
+            if (swatch == null) {
+                panel.addView(row, params)
+                continue
+            }
+            // The terminal label draws its own text only, and dialog styling recolours every TextView,
+            // so the swatch is a plain coloured square beside the label.
+            val line = LinearLayout(this)
+            line.orientation = LinearLayout.HORIZONTAL
+            line.gravity = Gravity.CENTER_VERTICAL
+            line.setOnClickListener { row.performClick() }
+            line.addView(View(this).apply { background = ColorDrawable(swatch or 0xff000000.toInt()) },
+                LinearLayout.LayoutParams(dp(12), dp(12)).apply { leftMargin = dp(8) })
+            line.addView(row, LinearLayout.LayoutParams(0, -1, 1f))
+            panel.addView(line, params)
         }
 
         val close = dialogButtonRow()
