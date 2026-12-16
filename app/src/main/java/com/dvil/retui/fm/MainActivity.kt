@@ -83,6 +83,18 @@ open class MainActivity : Activity() {
     private enum class Screen { HOME, TREE }
     private enum class SortMode { NAME_ASC, NAME_DESC, MODIFIED_NEWEST, MODIFIED_OLDEST, SIZE_LARGEST, SIZE_SMALLEST, TYPE }
 
+    /** File type groups for icon colours and MC skin roles. Hue is used when the colour comes from the theme. */
+    private enum class FileKind(val label: String, val skinRole: String, val hue: Float) {
+        FOLDER("Folders", "directory", 215f),
+        CODE("Code", "source", 28f),
+        DOC("Docs & text", "doc", 330f),
+        IMAGE("Images", "graph", 140f),
+        ARCHIVE("Archives & backups", "archive", 275f),
+        MEDIA("Audio & video", "media", 185f),
+        APK("APKs", "executable", 85f),
+        OTHER("Other", "_default_", -1f)
+    }
+
     private data class ThemeColorBinding(
         val label: String,
         val key: String,
@@ -1847,19 +1859,48 @@ open class MainActivity : Activity() {
     private fun termGlyph(glyph: String, dim: Boolean = false): TextView =
         glyphView(glyph, if (dim) termDim() else termInk(), max(12, outputTextSizeSp + 1))
 
+    private fun fileKind(name: String, directory: Boolean = false): FileKind {
+        if (directory) return FileKind.FOLDER
+        val lower = name.lowercase(Locale.US)
+        val ext = lower.substringAfterLast('.', "")
+        return when {
+            ext in KIND_ARCHIVE_EXTENSIONS || ext in BACKUP_EXTENSIONS -> FileKind.ARCHIVE
+            ext in KIND_IMAGE_EXTENSIONS -> FileKind.IMAGE
+            ext in KIND_MEDIA_EXTENSIONS -> FileKind.MEDIA
+            ext in APK_EXTENSIONS -> FileKind.APK
+            ext in CODE_EXTENSIONS -> FileKind.CODE
+            ext in DOCUMENT_EXTENSIONS || ext in TEXT_EXTENSIONS || lower in TEXT_FILE_NAMES -> FileKind.DOC
+            else -> FileKind.OTHER
+        }
+    }
+
     private fun nameGlyph(name: String, directory: Boolean = false): String {
         if (directory) return "\uF07B"
-        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+        val lower = name.lowercase(Locale.US)
+        val ext = lower.substringAfterLast('.', "")
         return when {
-            ext in setOf("jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "svg", "avif", "dng", "raw") -> "\uF03E"
-            ext in setOf("mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v", "ts") -> "\uF008"
-            ext in setOf("mp3", "flac", "ogg", "opus", "wav", "m4a", "aac", "amr", "mid") -> "\uF001"
-            ext == "apk" || ext == "apks" || ext == "xapk" -> "\uE70E"
-            ext in setOf("zip", "7z", "rar", "tar", "gz", "tgz", "xz", "bz2", "zst", "jar", "mcpack", "mcaddon") -> "\uF410"
+            ext in BACKUP_EXTENSIONS || lower.endsWith(".retui-backup.zip") -> "\uF1DA"
+            ext == "retui" -> "\uF120"
+            ext in FONT_EXTENSIONS -> "\uF031"
             ext == "pdf" -> "\uF1C1"
-            ext in setOf("txt", "md", "log", "csv", "doc", "docx", "odt", "rtf", "epub", "xls", "xlsx", "ppt", "pptx") -> "\uF0F6"
-            ext in setOf("kt", "java", "py", "js", "ts", "json", "xml", "html", "css", "sh", "c", "cpp", "h", "rs", "go", "yml", "yaml", "toml", "lua") -> "\uF121"
-            else -> "\uF15B"
+            ext == "md" || ext == "markdown" -> "\uF48A"
+            ext in setOf("doc", "docx", "odt", "rtf") -> "\uF1C2"
+            ext in setOf("xls", "xlsx", "ods", "csv", "tsv") -> "\uF1C3"
+            ext in setOf("ppt", "pptx", "odp") -> "\uF1C4"
+            ext in setOf("epub", "mobi", "azw3", "fb2", "cbz") -> "\uF02D"
+            ext in setOf("sh", "bash", "zsh", "fish") -> "\uF489"
+            ext in setOf("json", "toml", "yaml", "yml", "ini", "cfg", "conf", "properties", "env") -> "\uF013"
+            ext in setOf("db", "sqlite", "sql") -> "\uF1C0"
+            lower in TEXT_FILE_NAMES -> "\uF0F6"
+            else -> when (fileKind(name)) {
+                FileKind.IMAGE -> "\uF03E"
+                FileKind.MEDIA -> if (ext in VIDEO_EXTENSIONS) "\uF008" else "\uF001"
+                FileKind.APK -> "\uE70E"
+                FileKind.ARCHIVE -> "\uF410"
+                FileKind.CODE -> "\uF121"
+                FileKind.DOC -> "\uF0F6"
+                else -> "\uF15B"
+            }
         }
     }
 
@@ -2040,7 +2081,8 @@ open class MainActivity : Activity() {
                 fun right(view: TextView) = view.apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
                 for ((file, uri) in files) {
                     val row = termRow(listOf(
-                        termGlyph(nameGlyph(file.name)) to 26, termText(file.name) to 0,
+                        termGlyph(nameGlyph(file.name)).apply { typeIconColor(file.name, false)?.let(::setTextColor) } to 26,
+                        termText(file.name) to 0,
                         right(termText(humanSize(file.length()))) to 64,
                         right(termText(shortDate(file.lastModified()))) to 64
                     )) { openFile(file, uri) }
@@ -2621,6 +2663,9 @@ open class MainActivity : Activity() {
         holder.date.text = if (entry.isParent) "" else shortDate(modified)
         listOf(holder.mark, holder.icon, holder.label, holder.size).forEach { it.setTextColor(color) }
         holder.date.setTextColor(if (selected) selectionTextColor else withAlpha(color, 170))
+        if (!selected && !message && !entry.isParent && !entry.isSection) {
+            typeIconColor(entry.label, entry.isDirectory)?.let(holder.icon::setTextColor)
+        }
         commanderFileStyle(entry, marked, cursor)?.let { style ->
             cell.setBackgroundColor(style.background)
             listOf(holder.mark, holder.label, holder.size, holder.date).forEach { styleCommanderText(it, style) }
@@ -5584,6 +5629,7 @@ open class MainActivity : Activity() {
         items += "Accept frames from Launcher: ${if (acceptFrames) "On" else "Off"}" to {
             toggleLauncherFrames(acceptFrames)
         }
+        items += "File type colors: ${typeColorModeLabel()}" to { showTypeColorMenu() }
         items += "Font: ${currentFontModeLabel()}" to { showFontMenu() }
         items += "Font scale: ${fontScaleLabel(fontScaleOffsetSp)}" to { showFontScaleMenu() }
         showActionMenu("Appearance", items)
@@ -5736,7 +5782,39 @@ open class MainActivity : Activity() {
             else view.paintFlags and Paint.UNDERLINE_TEXT_FLAG.inv()
     }
 
-    private fun showThemeColorEditor(binding: ThemeColorBinding) {
+    private fun typeColorModeLabel(): String =
+        if (themePrefs().getString(PREF_TYPE_COLOR_MODE, TYPE_COLORS_THEME) == TYPE_COLORS_MONO) "Mono" else "Theme"
+
+    /** Icon colours per file type: Theme derives them from the current colours, Mono keeps one ink; each type can be overridden. */
+    private fun showTypeColorMenu() {
+        val prefs = themePrefs()
+        val mono = prefs.getString(PREF_TYPE_COLOR_MODE, TYPE_COLORS_THEME) == TYPE_COLORS_MONO
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+        items += "Mode: ${typeColorModeLabel()}" to {
+            prefs.edit().putString(PREF_TYPE_COLOR_MODE, if (mono) TYPE_COLORS_THEME else TYPE_COLORS_MONO).apply()
+            refreshThemeUi()
+            showTypeColorMenu()
+        }
+        FileKind.values().forEach { kind ->
+            val key = PREF_TYPE_COLOR_PREFIX + kind.name
+            val custom = prefs.contains(key)
+            val current = if (custom) prefs.getInt(key, fileTextColor) else themeTypeColor(kind) ?: fileTextColor
+            val value = if (custom) colorHex(current) else "theme"
+            items += "${kind.label}: $value" to {
+                showThemeColorEditor(ThemeColorBinding(kind.label, key, { current }) { color ->
+                    prefs.edit().putInt(key, color).apply()
+                }, saveAsThemeOverride = false)
+            }
+        }
+        items += "Reset type colors to theme" to {
+            prefs.edit().apply { FileKind.values().forEach { remove(PREF_TYPE_COLOR_PREFIX + it.name) } }.apply()
+            refreshThemeUi()
+            showTypeColorMenu()
+        }
+        showActionMenu("File type colors", items)
+    }
+
+    private fun showThemeColorEditor(binding: ThemeColorBinding, saveAsThemeOverride: Boolean = true) {
         var color = binding.get()
         val panel = dialogPanel(binding.label)
         val swatch = View(this)
@@ -5798,7 +5876,7 @@ open class MainActivity : Activity() {
                 return@addDialogButton
             }
             binding.set(parsed)
-            saveThemeColorOverride()
+            if (saveAsThemeOverride) saveThemeColorOverride()
             dialog.dismiss()
             refreshThemeUi()
         }
@@ -6188,19 +6266,44 @@ open class MainActivity : Activity() {
         if (marked) return skin.style("core", if (cursor) "markselect" else "marked").displayed
         if (cursor) return skin.style("core", "selected").displayed
         val ext = entry.label.substringAfterLast('.', "").lowercase(Locale.US)
+        val kind = fileKind(entry.label, entry.isDirectory)
         val role = when {
-            entry.isDirectory -> "directory"
-            ext in ARCHIVE_EXTENSIONS -> "archive"
-            ext in IMAGE_EXTENSIONS -> "graph"
-            ext in VIDEO_EXTENSIONS || ext in AUDIO_EXTENSIONS -> "media"
-            ext in setOf("c", "h", "cpp", "hpp", "kt", "java", "py", "js", "ts", "sh", "lua", "rs", "go", "xml", "json", "yaml", "yml") -> "source"
+            kind == FileKind.FOLDER -> kind.skinRole
             ext in setOf("db", "sqlite", "sql") -> "database"
             ext in setOf("tmp", "bak", "old") -> "temp"
-            ext in DOCUMENT_EXTENSIONS -> "doc"
+            kind == FileKind.APK -> "_default_"
+            kind != FileKind.OTHER -> kind.skinRole
             entry.file?.canExecute() == true -> "executable"
             else -> "_default_"
         }
         return skin.style("filehighlight", role).displayed
+    }
+
+    /** Icon colour for a file type, or null to keep the row's own text colour (Mono, or "Other" without an override). */
+    private fun typeIconColor(name: String, directory: Boolean): Int? {
+        val prefs = themePrefs()
+        if (prefs.getString(PREF_TYPE_COLOR_MODE, TYPE_COLORS_THEME) == TYPE_COLORS_MONO) return null
+        val kind = fileKind(name, directory)
+        val key = PREF_TYPE_COLOR_PREFIX + kind.name
+        if (prefs.contains(key)) return prefs.getInt(key, fileTextColor)
+        return themeTypeColor(kind)
+    }
+
+    /**
+     * Derives a type colour from the current theme: folders take the theme's own directory or accent colour when it
+     * differs from the text colour; other types keep a fixed hue at the brightness and saturation of the theme text.
+     */
+    private fun themeTypeColor(kind: FileKind): Int? {
+        if (kind == FileKind.OTHER) return null
+        val base = outputPanelColor or 0xff000000.toInt()
+        if (kind == FileKind.FOLDER) {
+            listOf(directoryTextColor, inputTextColor).firstOrNull { (it or 0xff000000.toInt()) != (fileTextColor or 0xff000000.toInt()) }
+                ?.let { return Readability.ensureContrast(it or 0xff000000.toInt(), base, Readability.TEXT) }
+        }
+        val hsv = FloatArray(3)
+        Color.colorToHSV(fileTextColor, hsv)
+        val tint = Color.HSVToColor(floatArrayOf(kind.hue, hsv[1].coerceIn(0.45f, 0.7f), hsv[2].coerceIn(0.75f, 1f)))
+        return Readability.ensureContrast(tint, base, Readability.TEXT)
     }
 
     private fun iconColor(selected: Boolean): Int {
@@ -7395,6 +7498,20 @@ open class MainActivity : Activity() {
             setOf("mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v", "mp3", "wav", "flac", "m4a", "ogg", "opus", "aac", "pdf") +
             setOf("apk")
         private val ARCHIVE_EXTENSIONS = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "jar")
+        private val BACKUP_EXTENSIONS = setOf("bak", "old", "backup")
+        private val FONT_EXTENSIONS = setOf("ttf", "otf", "woff", "woff2")
+        private val APK_EXTENSIONS = setOf("apk", "apks", "xapk")
+        private val CODE_EXTENSIONS = setOf("c", "h", "cpp", "hpp", "kt", "kts", "java", "py", "js", "ts", "sh", "lua", "rs", "go", "zig",
+            "xml", "json", "yaml", "yml", "toml", "html", "css", "gradle", "sql")
+        private val TEXT_EXTENSIONS = setOf("log", "ini", "cfg", "conf", "properties", "srt", "tsv", "epub", "ods", "odp")
+        private val TEXT_FILE_NAMES = setOf("license", "readme", "changelog", "notice", "copying", "authors")
+        private val KIND_ARCHIVE_EXTENSIONS = ARCHIVE_EXTENSIONS + setOf("tgz", "zst", "mcpack", "mcaddon")
+        private val KIND_IMAGE_EXTENSIONS = IMAGE_EXTENSIONS + setOf("dng", "raw")
+        private val KIND_MEDIA_EXTENSIONS = VIDEO_EXTENSIONS + AUDIO_EXTENSIONS + setOf("amr", "mid")
+        private const val PREF_TYPE_COLOR_MODE = "theme.typeColors.mode"
+        private const val PREF_TYPE_COLOR_PREFIX = "theme.typeColors."
+        private const val TYPE_COLORS_THEME = "theme"
+        private const val TYPE_COLORS_MONO = "mono"
         private val DIRECTORY_TYPE_TOKENS = setOf("dir", "dirs", "directory", "directories", "folder", "folders")
         private val SEARCH_TYPE_TOKENS = setOf(
             "image", "images", "img", "photo", "photos",
