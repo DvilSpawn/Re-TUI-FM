@@ -723,7 +723,7 @@ open class MainActivity : Activity() {
         }
         workspaceBorder = border
         val header = buildTitleBar()
-        main.addView(header, LinearLayout.LayoutParams(-1, dp(33)))
+        main.addView(header, LinearLayout.LayoutParams(-1, dp(31)))
         val frame = FrameLayout(this).apply { addView(border, FrameLayout.LayoutParams(-1, -1)) }
         workspaceFrame = frame
         val mainParams = FrameLayout.LayoutParams(-1, -1)
@@ -788,9 +788,9 @@ open class MainActivity : Activity() {
         val workspaceParams = LinearLayout.LayoutParams(-1, 0, 1f)
         workspaceParams.topMargin = dp(1)
         main.addView(workspace, workspaceParams)
-        main.addView(buildCommandLine(), LinearLayout.LayoutParams(-1, dp(36)))
+        main.addView(buildCommandLine(), LinearLayout.LayoutParams(-1, dp(34)))
         main.addView(buildFunctionBar(), LinearLayout.LayoutParams(-1, dp(64)))
-        main.addView(buildStatusLine(), LinearLayout.LayoutParams(-1, dp(22)))
+        main.addView(buildStatusLine(), LinearLayout.LayoutParams(-1, dp(21)))
         applyLayoutMode()
         renderJobPanel()
         return root
@@ -1196,7 +1196,7 @@ open class MainActivity : Activity() {
 
     private fun buildActionBar(bar: LinearLayout) {
         actionBarScreen = currentScreen
-        bar.layoutParams?.let { it.height = dp(40); bar.layoutParams = it }
+        bar.layoutParams?.let { it.height = dp(37); bar.layoutParams = it }
         bar.setBackgroundColor(termPaper())
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
@@ -1331,9 +1331,9 @@ open class MainActivity : Activity() {
             val inset = max(1, dp(1))
             pane.background = ColorDrawable(termPaper())
             pane.setPadding(dp(4), 0, dp(4), 0)
-            pane.addView(buildTermDirHeader(), LinearLayout.LayoutParams(-1, dp(30)))
+            pane.addView(buildTermDirHeader(), LinearLayout.LayoutParams(-1, dp(28)))
             pane.addView(termDivider(), LinearLayout.LayoutParams(-1, inset))
-            pane.addView(buildTermColumnHeader(), LinearLayout.LayoutParams(-1, dp(24)).apply { setMargins(dp(2), 0, dp(2), 0) })
+            pane.addView(buildTermColumnHeader(), LinearLayout.LayoutParams(-1, dp(22)).apply { setMargins(dp(2), 0, dp(2), 0) })
             rightTitleView = null
             breadcrumbRow = null
         } else {
@@ -2200,9 +2200,30 @@ open class MainActivity : Activity() {
                     row.contentDescription = "Open ${file.name}"
                     panel.body.addView(row)
                 }
+                // The page ends on whole rows: drop the newest-list rows that would only show in part.
+                panel.body.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+                    override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
+                        v.removeOnLayoutChangeListener(this)
+                        v.post { trimNewestRows(panel) }
+                    }
+                })
             }
         }.start()
         return panel.root
+    }
+
+    private fun trimNewestRows(panel: TermPanel) {
+        val scroll = generateSequence(panel.root.parent) { it.parent }.filterIsInstance<ScrollView>().firstOrNull() ?: return
+        var overflow = (scroll.getChildAt(0)?.height ?: return) - scroll.height
+        var shown = panel.body.childCount
+        for (index in panel.body.childCount - 1 downTo 1) {
+            if (overflow <= 0) break
+            val row = panel.body.getChildAt(index)
+            overflow -= row.height
+            row.visibility = View.GONE
+            shown--
+        }
+        panel.meta.text = "0:$shown"
     }
 
     /** Newest visible files across storage, straight from MediaStore so it stays cheap. */
@@ -7651,7 +7672,7 @@ open class MainActivity : Activity() {
         private const val FEEDBACK_URL = "https://github.com/DvilSpawn/Re-TUI-FM/issues/new"
         private const val PRIVACY_URL = "https://github.com/DvilSpawn/Re-TUI-FM/blob/master/docs/privacy.html"
         private const val FILE_ROW_HEIGHT_DP = 32
-        private const val TERM_ROW_DP = 30
+        private const val TERM_ROW_DP = 26
         private const val TERM_MARK_DP = 18
         private const val TERM_ICON_DP = 22
         private const val TERM_SIZE_DP = 64
