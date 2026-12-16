@@ -178,7 +178,13 @@ open class MainActivity : Activity() {
     private val folderCountCache = HashMap<String, Int>()
     /** Touch users never see the keyboard cursor in compact mode; it appears once a key is pressed. */
     private var cursorFromKeys = false
-    private var actionBarScreen: Screen? = null
+    private var actionBarKey: String? = null
+    /** Chip tokens at the start of the prompt, e.g. [search, image, >10MB]; free text follows them. */
+    private val chipTokens = ArrayList<String>()
+    private var chipPlace: File? = null
+    private var chipWatcherMuted = false
+    private var nameFilter = ""
+    private var nameFilterDir: String? = null
     private var quickPreview: View? = null
     private var pendingListPosition: Pair<Int, Int>? = null
     private var setupOverlay: View? = null
@@ -186,7 +192,7 @@ open class MainActivity : Activity() {
     private var setupStep = 0
     private var setupFirstRun = false
     private var functionBar: LinearLayout? = null
-    private var commandLineView: TextView? = null
+    private var promptInput: EditText? = null
     private var showHidden = false
     private var contentHost: FrameLayout? = null
     private var leftFooterView: TextView? = null
@@ -531,6 +537,7 @@ open class MainActivity : Activity() {
         }
         if (quickPreview != null) return dismissQuickPreview()
         paneDialog?.let { it.dismiss(); restoreAppearanceForm(); return }
+        if (chipTokens.isNotEmpty() || promptFreeText().isNotEmpty()) return resetPrompt()
         if (selectedPaths.isNotEmpty() || shareSelectionMode) {
             closeShareSelection()
             return
@@ -788,8 +795,9 @@ open class MainActivity : Activity() {
         val workspaceParams = LinearLayout.LayoutParams(-1, 0, 1f)
         workspaceParams.topMargin = dp(1)
         main.addView(workspace, workspaceParams)
-        main.addView(buildCommandLine(), LinearLayout.LayoutParams(-1, dp(34)))
+        // Chips sit above the prompt, as suggestions do over the Launcher's command line.
         main.addView(buildFunctionBar(), LinearLayout.LayoutParams(-1, dp(64)))
+        main.addView(buildCommandLine(), LinearLayout.LayoutParams(-1, dp(34)))
         main.addView(buildStatusLine(), LinearLayout.LayoutParams(-1, dp(21)))
         applyLayoutMode()
         renderJobPanel()
@@ -806,7 +814,7 @@ open class MainActivity : Activity() {
         menuBarView?.visibility = if (compact) View.GONE else View.VISIBLE
         selectionSurface?.let { surface ->
             // In compact mode selection actions sit above the command line, replacing the action bar.
-            surface.layoutParams = FrameLayout.LayoutParams(-1, dp(if (compact) 48 else 32), if (compact) Gravity.BOTTOM else Gravity.TOP)
+            surface.layoutParams = FrameLayout.LayoutParams(-1, dp(if (compact) 37 else 32), if (compact) Gravity.BOTTOM else Gravity.TOP)
         }
         updateFunctionBar()
     }
@@ -835,7 +843,7 @@ open class MainActivity : Activity() {
         selectionSurface?.visibility = row.visibility
         if (compactLayout()) {
             functionBar?.visibility = if (row.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            rightListView?.setPadding(0, 0, 0, if (row.visibility == View.VISIBLE) dp(48) else 0)
+            rightListView?.setPadding(0, 0, 0, if (row.visibility == View.VISIBLE) dp(37) else 0)
         }
         if (!hasWork) {
             selectionScrollView?.scrollTo(0, 0)
@@ -876,7 +884,8 @@ open class MainActivity : Activity() {
         val count = label(countText, max(10, outputTextSizeSp - 2), true)
         count.gravity = Gravity.CENTER_VERTICAL
         count.setTextColor(moduleButtonTextColor)
-        row.addView(count, LinearLayout.LayoutParams(dp(selectionCountWidthDp()), -1))
+        // On phones the prompt reads "3 marked", so the row holds only chips.
+        if (!compactLayout() || selectedPaths.isEmpty() || shareSelectionMode) row.addView(count, LinearLayout.LayoutParams(dp(selectionCountWidthDp()), -1))
         if (shareSelectionMode) {
             if (selectedPaths.isNotEmpty()) addSelectionAction(row, "SHARE") { shareSelectedFiles() }
             return
@@ -892,6 +901,14 @@ open class MainActivity : Activity() {
                 addSelectionAction(row, "TRASH") { confirmBulkTrash() }
                 addSelectionAction(row, "SHARE") { shareSelectedFiles() }
                 addSelectionAction(row, "ZIP") { promptZipSelected() }
+                if (compactLayout()) {
+                    addSelectionAction(row, "RENAME") { if (selected.size == 1) promptRename(selected.first()) else promptBatchRename() }
+                    addSelectionAction(row, "DUPLICATE") { duplicateSelected() }
+                    addSelectionAction(row, "OPEN WITH") { withSelected("OPEN") { openFile(it) } }
+                    addSelectionAction(row, "PROPERTIES") { withSelected("PROPERTIES") { showProperties(it) } }
+                    addSelectionAction(row, "ALL") { selectVisible(false) }
+                    addSelectionAction(row, "INVERT") { selectVisible(true) }
+                }
             }
         } else if (pendingMovePaths.isNotEmpty()) {
             addSelectionAction(row, "MOVE HERE") { confirmMoveHere() }
@@ -904,11 +921,9 @@ open class MainActivity : Activity() {
 
     private fun addSelectionAction(parent: LinearLayout, text: String, action: () -> Unit) {
         if (compactLayout()) {
-            // The first child is the count label, so keys number from 1.
-            val key = termFunctionKey(parent.childCount, text.lowercase(Locale.US).replaceFirstChar { it.uppercase() }, fill = false)
-            key.contentDescription = text.lowercase(Locale.US)
-            key.setOnClickListener { action() }
-            parent.addView(key, LinearLayout.LayoutParams(-2, dp(28)).apply { leftMargin = dp(8) })
+            val chip = termChip(text.lowercase(Locale.US))
+            chip.setOnClickListener { action() }
+            parent.addView(chip, LinearLayout.LayoutParams(-2, dp(28)).apply { rightMargin = dp(6) })
             return
         }
         val button = label(text, max(9, outputTextSizeSp - 3), true)
@@ -1116,13 +1131,31 @@ open class MainActivity : Activity() {
     }
 
     private fun buildCommandLine(): View {
-        val command = termText("", dim = true, sizeSp = max(11, outputTextSizeSp))
+        val command = EditText(this)
         command.id = R.id.fm_command_button
+        command.setSingleLine(true)
+        command.typeface = appTypeface ?: Typeface.MONOSPACE
+        command.setTextSize(scaledFontSp(max(11, outputTextSizeSp), fontScaleOffsetSp))
+        command.setTextColor(termInk())
+        command.setHintTextColor(termDim())
+        command.background = null
+        command.includeFontPadding = false
         command.setPadding(dp(8), 0, dp(6), 0)
-        commanderSkin?.style("core", "commandline")?.displayed?.let { styleCommanderText(command, it, background = true) }
-        command.contentDescription = "Open file command palette"
-        command.setOnClickListener { promptCommand() }
-        commandLineView = command
+        command.inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        command.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO or android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) command.textCursorDrawable = GradientDrawable().apply { setColor(termInk()); setSize(dp(8), dp(16)) }
+        commanderSkin?.style("core", "commandline")?.displayed?.let { styleCommanderText(command, it, background = false) }
+        command.contentDescription = "Command line"
+        // Not focusable until tapped, so the keyboard stays shut and hardware keys keep moving the list.
+        command.isFocusable = false
+        command.setOnClickListener { focusPrompt() }
+        command.setOnEditorActionListener { _, _, _ -> runPrompt(); true }
+        command.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) = onPromptEdited(s?.toString().orEmpty())
+        })
+        promptInput = command
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
         row.gravity = Gravity.CENTER_VERTICAL
@@ -1132,7 +1165,7 @@ open class MainActivity : Activity() {
             setColor(termPaper()); setStroke(inset, termLine())
         })).apply { setLayerInset(0, -inset, 0, -inset, -inset) }
         row.setPadding(dp(8), inset, dp(8), 0)
-        row.setOnClickListener { promptCommand() }
+        row.setOnClickListener { focusPrompt() }
         val path = termText("", sizeSp = max(11, outputTextSizeSp)).apply {
             setTextColor(promptTextColor())
             ellipsize = TextUtils.TruncateAt.START
@@ -1145,7 +1178,14 @@ open class MainActivity : Activity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, LinearLayout.LayoutParams(-2, -1))
         row.addView(command, LinearLayout.LayoutParams(-2, -1))
-        row.addView(View(this).apply { setBackgroundColor(termInk()) }, LinearLayout.LayoutParams(dp(8), dp(16)))
+        val block = View(this).apply { setBackgroundColor(termInk()) }
+        command.setOnFocusChangeListener { _, focused ->
+            block.visibility = if (focused) View.GONE else View.VISIBLE
+            // While typing the field takes the whole line; a wrap-width field scrolls its last letters under the cursor.
+            command.layoutParams = LinearLayout.LayoutParams(if (focused) 0 else -2, -1, if (focused) 1f else 0f)
+            if (!focused) command.isFocusable = false
+        }
+        row.addView(block, LinearLayout.LayoutParams(dp(8), dp(16)))
         row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         return row
     }
@@ -1163,7 +1203,7 @@ open class MainActivity : Activity() {
         val bar = functionBar ?: return
         bar.removeAllViews()
         if (compactLayout()) {
-            buildActionBar(bar)
+            buildChipRow(bar)
             return
         }
         bar.visibility = View.VISIBLE
@@ -1194,40 +1234,181 @@ open class MainActivity : Activity() {
         }
     }
 
-    private fun buildActionBar(bar: LinearLayout) {
-        actionBarScreen = currentScreen
+    /** The bottom chip row: root commands, then the next step of whatever chip the prompt holds. */
+    private fun buildChipRow(bar: LinearLayout) {
+        actionBarKey = chipKey()
         bar.layoutParams?.let { it.height = dp(37); bar.layoutParams = it }
         bar.setBackgroundColor(termPaper())
+        // A hint is measured even under text, so it would push the cursor away from the chips.
+        promptInput?.hint = if (chipTokens.isEmpty()) promptHint() else null
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
         row.gravity = Gravity.CENTER_VERTICAL
-        row.setPadding(dp(2), 0, dp(2), 0)
-        val home = currentScreen == Screen.HOME
-        val lastFolder = NavigationStateStore.last(themePrefs()) ?: homeDirectory()
-        val actions = if (home) listOf(
-            Triple("Browse", "Browse ${lastFolder.name.ifBlank { "storage" }}") { navigateMain(lastFolder) },
-            Triple("Places", "Places and bookmarks") { showPlacesMenu() },
-            Triple("Search", "Search all files") { promptSearch(null, "Search all storage") },
-            Triple("More", "More menus") { showMoreMenu() }
-        ) else listOf(
-            Triple("Places", "Places and bookmarks") { showPlacesMenu() },
-            Triple("Search", "Search this folder") { promptSearch(contentPane().directory, "Search current folder") },
-            Triple("Sort", "Sort order") { showSortMenu() },
-            Triple("New", "New folder or file") {
-                showActionMenu("New", listOf(
-                    "Folder" to { promptMkdir() },
-                    "Text file" to { promptNewTextFile() }
-                ))
-            },
-            Triple("More", "More menus") { showMoreMenu() }
-        )
-        actions.forEachIndexed { index, (text, description, action) ->
-            val button = termFunctionKey(index + 1, text)
-            button.contentDescription = description
-            button.setOnClickListener { action() }
-            row.addView(button, LinearLayout.LayoutParams(0, dp(28), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
+        row.setPadding(dp(6), 0, dp(2), 0)
+        for ((text, action) in chipsForPrompt()) {
+            val chip = termChip(text)
+            chip.setOnClickListener { action() }
+            row.addView(chip, LinearLayout.LayoutParams(-2, dp(28)).apply { rightMargin = dp(6) })
         }
-        bar.addView(row, LinearLayout.LayoutParams(-1, -1))
+        bar.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(row, FrameLayout.LayoutParams(-2, -1))
+        }, LinearLayout.LayoutParams(-1, -1))
+    }
+
+    private fun termChip(text: String): TextView = label(text, max(9, outputTextSizeSp - 3), true).apply {
+        gravity = Gravity.CENTER
+        setTextColor(moduleButtonTextColor)
+        background = functionButtonBackground()
+        setPadding(dp(10), 0, dp(10), 0)
+        contentDescription = text
+    }
+
+    private fun chipKey(): String = "$currentScreen|$rightVirtualTitle|$chipTokens|${OperationStore.active(this) != null}"
+
+    private fun chipsForPrompt(): List<Pair<String, () -> Unit>> = when (chipTokens.firstOrNull()) {
+        null -> buildList {
+            if (OperationStore.active(this@MainActivity) != null) add("jobs" to { showOperationCenter() })
+            if (currentScreen == Screen.HOME) {
+                val lastFolder = NavigationStateStore.last(themePrefs()) ?: homeDirectory()
+                add("browse" to { navigateMain(lastFolder) })
+            }
+            if (currentScreen == Screen.TREE && rightVirtualTitle == "TRASH") add("empty trash" to { confirmEmptyTrash() })
+            for (root in listOf("places", "search", "sort", "new", "command")) add(root to { pushChip(root) })
+            add("settings" to { appearanceReturnForm = null; showSettingsMenu() })
+        }
+        "places" -> buildList {
+            for (entry in placeEntries(includeRecent = false)) {
+                if (entry.isTrashPlace) add("trash" to { resetPrompt(); showTrashContents() })
+                else entry.file?.takeIf { it.isDirectory }?.let { file -> add(entry.label.lowercase(Locale.US) to { choosePlace(entry.label, file) }) }
+            }
+            NavigationStateStore.recent(themePrefs()).forEach { file ->
+                val name = file.name.ifBlank { file.absolutePath }.lowercase(Locale.US)
+                if (none { it.first == name }) add(name to { choosePlace(name, file) })
+            }
+        }
+        "search" -> when (chipTokens.size) {
+            1 -> (listOf("any") + SEARCH_CHIP_TYPES).map { it to { pushChip(it) } }
+            2 -> (listOf("any") + SEARCH_CHIP_SIZES.keys).map { it to { pushChip(it) } }
+            3 -> (listOf("any") + SEARCH_CHIP_TIMES.keys).map { it to { pushChip(it) } }
+            else -> listOf("go" to { runPrompt() })
+        }
+        "sort" -> sortOptions().map { (text, action) -> text.lowercase(Locale.US) to { resetPrompt(); action() } }
+        "new" -> listOf("folder" to { resetPrompt(); promptMkdir() }, "text file" to { resetPrompt(); promptNewTextFile() })
+        "command" -> PROMPT_COMMANDS.map { word -> word to { setPromptText("$word "); focusPrompt() } }
+        else -> emptyList()
+    }
+
+    private fun promptHint(): String = when {
+        selectedPaths.isNotEmpty() -> "${selectedPaths.size} marked"
+        currentScreen == Screen.HOME -> "search all storage"
+        else -> "filter by name"
+    }
+
+    private fun chipPrefix(): String = if (chipTokens.isEmpty()) "" else chipTokens.joinToString(" ") + " "
+
+    private fun promptFreeText(): String = promptInput?.text?.toString().orEmpty().removePrefix(chipPrefix())
+
+    private fun setPromptText(free: String) {
+        val input = promptInput ?: return
+        val prefix = chipPrefix()
+        val text = android.text.SpannableString(prefix + free)
+        if (prefix.isNotEmpty()) text.setSpan(android.text.style.ForegroundColorSpan(termAccent()), 0, prefix.length - 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        chipWatcherMuted = true
+        input.setText(text)
+        input.setSelection(text.length)
+        chipWatcherMuted = false
+    }
+
+    /** Deleting into a chip removes the whole chip; plain text with no chip filters the open folder. */
+    private fun onPromptEdited(text: String) {
+        if (chipWatcherMuted) return
+        val prefix = chipPrefix()
+        if (prefix.isNotEmpty() && !text.startsWith(prefix)) {
+            chipTokens.removeAt(chipTokens.lastIndex)
+            if (chipTokens.size < 2) chipPlace = null
+            setPromptText("")
+            updateFunctionBar()
+            return
+        }
+        if (chipTokens.isEmpty()) applyNameFilter(text.trim())
+    }
+
+    private fun applyNameFilter(filter: String) {
+        val folderView = currentScreen == Screen.TREE && rightVirtualTitle == null && activeArchive == null && activeProvider == null
+        if (filter == nameFilter || !folderView && filter.isNotEmpty()) return
+        nameFilter = filter
+        nameFilterDir = rightPane.directory.absolutePath
+        if (currentScreen != Screen.TREE) return
+        rightPane.cursor = 0
+        reloadPane(rightPane)
+        renderPane(Panel.RIGHT)
+    }
+
+    private fun pushChip(token: String) {
+        if (chipTokens.isEmpty()) applyNameFilter("")
+        chipTokens += token
+        setPromptText("")
+        updateFunctionBar()
+        if (token == "command" || chipTokens.firstOrNull() == "search" && chipTokens.size == 4) focusPrompt()
+    }
+
+    private fun choosePlace(name: String, dir: File) {
+        chipTokens.clear()
+        chipTokens += listOf("places", name.lowercase(Locale.US))
+        chipPlace = dir
+        setPromptText("")
+        navigateMain(dir)
+        updateFunctionBar()
+    }
+
+    private fun focusPrompt() {
+        val input = promptInput ?: return
+        input.isFocusableInTouchMode = true
+        input.requestFocus()
+        input.setSelection(input.text.length)
+        (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+            .showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun resetPrompt() {
+        chipTokens.clear()
+        chipPlace = null
+        setPromptText("")
+        applyNameFilter("")
+        promptInput?.let { input ->
+            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                .hideSoftInputFromWindow(input.windowToken, 0)
+            input.clearFocus()
+        }
+        updateFunctionBar()
+    }
+
+    /** Enter on the prompt: search in the chosen place, run the built search, or run a file command. */
+    private fun runPrompt() {
+        val free = promptFreeText().trim()
+        val tokens = chipTokens.toList()
+        val place = chipPlace
+        val root = if (currentScreen == Screen.HOME) null else contentPane().directory
+        when (tokens.firstOrNull()) {
+            null -> if (currentScreen == Screen.HOME && free.isNotEmpty()) { resetPrompt(); runFind(searchRequestFromText(free), null) }
+                else promptInput?.let { (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(it.windowToken, 0) }
+            "places" -> if (place != null && free.isNotEmpty()) { resetPrompt(); runFind(searchRequestFromText(free), place) }
+            "search" -> {
+                val filters = listOfNotNull(
+                    tokens.getOrNull(1)?.takeIf { it != "any" },
+                    SEARCH_CHIP_SIZES[tokens.getOrNull(2)],
+                    SEARCH_CHIP_TIMES[tokens.getOrNull(3)]
+                )
+                if (free.isEmpty() && filters.isEmpty()) return
+                resetPrompt()
+                runFind(searchRequestFromText((listOf(free.ifEmpty { "*" }) + filters).joinToString(" ")), root)
+            }
+            "command" -> if (free.isNotEmpty()) {
+                resetPrompt()
+                CommandParser.parse(free).fold(::executeCommand) { showOutput("COMMAND", it.message ?: "Invalid command") }
+            }
+        }
     }
 
     private fun termOutlineButton(text: String): View = termText(text).apply {
@@ -1239,39 +1420,6 @@ open class MainActivity : Activity() {
         background = fill
         isClickable = true
         isFocusable = true
-    }
-
-    /** "1Open": the number in ink, the label as an inverted block, like MC's function key bar. */
-    private fun termFunctionKey(number: Int, text: String, fill: Boolean = true): View {
-        val key = LinearLayout(this)
-        key.orientation = LinearLayout.HORIZONTAL
-        key.isClickable = true
-        key.isFocusable = true
-        key.addView(termText("$number", dim = true).apply { gravity = Gravity.CENTER; setPadding(0, 0, dp(3), 0) }, LinearLayout.LayoutParams(-2, -1))
-        val labelView = termText(text).apply {
-            gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            setPadding(dp(6), 0, dp(4), 0)
-            setTextColor(moduleButtonTextColor or 0xff000000.toInt())
-        }
-        labelView.background = android.graphics.drawable.StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_pressed), ColorDrawable(withAlpha(termInk(), 90)))
-            addState(intArrayOf(), ColorDrawable(moduleButtonBgColor or 0xff000000.toInt()))
-        }
-        labelView.isDuplicateParentStateEnabled = true
-        key.addView(labelView, if (fill) LinearLayout.LayoutParams(0, -1, 1f) else LinearLayout.LayoutParams(-2, -1))
-        return key
-    }
-
-    private fun showMoreMenu() {
-        showActionMenu("Menus", listOf(
-            "File" to { showFileMenu() },
-            "Selection" to { showEditMenu() },
-            "View" to { showViewMenu() },
-            "Command" to { showCommandMenu() },
-            "Options" to { showOptionsMenu() },
-            "Help" to { showHelpPopup() },
-            "Close RE:TUI FM" to { finish() }
-        ))
     }
 
     private fun runFunctionAction(number: Int) {
@@ -1648,17 +1796,17 @@ open class MainActivity : Activity() {
         return bar
     }
 
-    private fun showSortMenu() {
-        showActionMenu("Sort order", listOf(
-            "Name A–Z" to { rightSortMode = SortMode.NAME_ASC; sortRightPane() },
-            "Name Z–A" to { rightSortMode = SortMode.NAME_DESC; sortRightPane() },
-            "Newest first" to { rightSortMode = SortMode.MODIFIED_NEWEST; sortRightPane() },
-            "Oldest first" to { rightSortMode = SortMode.MODIFIED_OLDEST; sortRightPane() },
-            "Largest first" to { rightSortMode = SortMode.SIZE_LARGEST; sortRightPane() },
-            "Smallest first" to { rightSortMode = SortMode.SIZE_SMALLEST; sortRightPane() },
-            "File type" to { rightSortMode = SortMode.TYPE; sortRightPane() }
-        ))
-    }
+    private fun showSortMenu() = showActionMenu("Sort order", sortOptions())
+
+    private fun sortOptions(): List<Pair<String, () -> Unit>> = listOf(
+        "Name A–Z" to SortMode.NAME_ASC,
+        "Name Z–A" to SortMode.NAME_DESC,
+        "Newest first" to SortMode.MODIFIED_NEWEST,
+        "Oldest first" to SortMode.MODIFIED_OLDEST,
+        "Largest first" to SortMode.SIZE_LARGEST,
+        "Smallest first" to SortMode.SIZE_SMALLEST,
+        "File type" to SortMode.TYPE
+    ).map { (text, mode) -> text to { rightSortMode = mode; sortRightPane() } }
 
     private fun updateSortButtons() {
         // Faded labels vanish on the inverted header bar, so the active column is marked by its arrow alone.
@@ -2261,7 +2409,7 @@ open class MainActivity : Activity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode != KeyEvent.KEYCODE_BACK) cursorFromKeys = true
-        if (paneDialog == null && handleHardwareKey(event.keyCode, event)) return true
+        if (paneDialog == null && promptInput?.hasFocus() != true && handleHardwareKey(event.keyCode, event)) return true
         return super.dispatchKeyEvent(event)
     }
 
@@ -2314,7 +2462,7 @@ open class MainActivity : Activity() {
                 true
             }
             KeyEvent.KEYCODE_SLASH -> {
-                promptCommand()
+                pushChip("command")
                 true
             }
             else -> false
@@ -2385,7 +2533,8 @@ open class MainActivity : Activity() {
         // A storage root's parent (e.g. /storage/emulated) is unreadable on Android; Home is the way up.
         if (!isStorageRoot(dir)) pane.rows.add(FileEntry(dir.parentFile, "/..", true, true))
         val children = dir.listFiles()
-        val files = children?.filter { showHidden || !it.name.startsWith(".") }.orEmpty()
+        val filter = nameFilter.takeIf { pane === rightPane && nameFilterDir == dir.absolutePath }.orEmpty()
+        val files = children?.filter { (showHidden || !it.name.startsWith(".")) && it.name.contains(filter, ignoreCase = true) }.orEmpty()
         val sorted = if (pane === rightPane) sortedFiles(files) else files.sortedWith(
             compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.US) }
         )
@@ -2672,8 +2821,9 @@ open class MainActivity : Activity() {
         }
         renderBreadcrumbs()
         updateTermHeader()
-        if (compactLayout() && actionBarScreen != currentScreen) updateFunctionBar()
-        commandLineView?.text = if (currentScreen == Screen.HOME) "cd · ls · find · open" else "command…"
+        // Leaving the folder drops its name filter.
+        if (nameFilter.isNotEmpty() && nameFilterDir != rightPane.directory.absolutePath) { nameFilter = ""; if (chipTokens.isEmpty()) setPromptText("") }
+        if (compactLayout() && actionBarKey != chipKey()) updateFunctionBar()
         promptPathView?.text = if (currentScreen == Screen.HOME) "~" else tildePath(rightPane.directory).let { if (it.length > 28) "…" + it.takeLast(27) else it }
         updateTitleBar()
         updateStatusLine()
@@ -4730,11 +4880,7 @@ open class MainActivity : Activity() {
             "SIZE > 10M" to "size>10M",
             "NEWER 7D" to "newer>7d"
         )) {
-            val chip = label(caption, max(9, outputTextSizeSp - 3), true)
-            chip.gravity = Gravity.CENTER
-            chip.setTextColor(moduleButtonTextColor)
-            chip.background = functionButtonBackground()
-            chip.setPadding(dp(10), 0, dp(10), 0)
+            val chip = termChip(caption)
             chip.contentDescription = "Search filter $caption"
             chip.setOnClickListener {
                 if (token == null) input.requestFocus()
@@ -4804,36 +4950,6 @@ open class MainActivity : Activity() {
             .map { query -> query to { runFind(searchRequestFromText(query), root) } }
             .toList()
         showActionMenu("Search history", items)
-    }
-
-    private fun promptCommand() {
-        val panel = dialogPanel("COMMAND")
-        val input = EditText(this).apply {
-            setSingleLine(true)
-            typeface = appTypeface
-            setTextColor(inputTextColor)
-            setHintTextColor(withAlpha(inputTextColor, 145))
-            setTextSize(scaledFontSp(inputFontSizeSp, fontScaleOffsetSp))
-            setPadding(dp(8), 0, dp(8), 0)
-            background = addressDrawable()
-            hint = "find, cd, open, copy, move, trash..."
-        }
-        panel.addView(input, LinearLayout.LayoutParams(-1, dp(48)))
-        val help = label("Commands are local and guarded; shell syntax is disabled.", max(9, outputTextSizeSp - 3), false)
-        help.setSingleLine(false)
-        help.setTextColor(withAlpha(outputTextColor, 175))
-        panel.addView(help, LinearLayout.LayoutParams(-1, dp(34)))
-        lateinit var dialog: PaneDialog
-        val buttons = dialogButtonRow()
-        addDialogButton(buttons, "CANCEL") { dialog.dismiss() }
-        addDialogButton(buttons, "RUN") {
-            val command = input.text.toString().trim()
-            val result = CommandParser.parse(command)
-            dialog.dismiss()
-            result.fold(::executeCommand) { showOutput("COMMAND", it.message ?: "Invalid command") }
-        }
-        panel.addView(buttons, LinearLayout.LayoutParams(-1, dp(48)))
-        dialog = showDialogPanel(panel, input)
     }
 
     private fun executeCommand(command: FmCommand) {
@@ -5710,7 +5826,7 @@ open class MainActivity : Activity() {
             "Places" to { showPlacesMenu() },
             "Recent folders" to { showRecentMenu() },
             "Background jobs" to { showOperationCenter() },
-            "File commands" to { promptCommand() },
+            "File commands" to { pushChip("command") },
             "Categories and storage" to { showHome() }
         ))
     }
@@ -5739,8 +5855,17 @@ open class MainActivity : Activity() {
         showActionMenu(
             "Settings",
             listOf(
-                "Trash cleanup: $value" to { showTrashRetentionMenu() },
                 "Appearance" to { showAppearanceMenu() },
+                "Trash cleanup: $value" to { showTrashRetentionMenu() },
+                "Hidden files: ${if (showHidden) "shown" else "hidden"}" to {
+                    showHidden = !showHidden
+                    themePrefs().edit().putBoolean("show_hidden", showHidden).apply()
+                    selectedPaths.clear()
+                    reloadAll()
+                },
+                "Storage access" to { ensureStorageAccess(userInitiated = true) },
+                "Add provider folder" to { pickProviderRoot() },
+                "Help" to { showHelpPopup() },
                 "Rate on Google Play" to { openPlayListing() },
                 "Send feedback" to { openExternal(Uri.parse(FEEDBACK_URL), null, "Feedback") },
                 "Privacy" to { showOutput("PRIVACY", "${privacySummary()}\n\nPolicy:\n$PRIVACY_URL") }
@@ -7709,6 +7834,10 @@ open class MainActivity : Activity() {
         private const val PREF_ROLE_PREFIX = "theme.role."
         private const val TYPE_COLORS_MONO = "mono"
         private val DIRECTORY_TYPE_TOKENS = setOf("dir", "dirs", "directory", "directories", "folder", "folders")
+        private val PROMPT_COMMANDS = listOf("cd", "find", "open", "preview", "mkdir", "rename", "copy", "move", "trash", "zip", "extract", "fav", "recent", "ls", "pwd", "help")
+        private val SEARCH_CHIP_TYPES = listOf("image", "video", "audio", "doc", "archive", "apk")
+        private val SEARCH_CHIP_SIZES = linkedMapOf(">1MB" to "size>1M", ">10MB" to "size>10M", ">100MB" to "size>100M", ">1GB" to "size>1G")
+        private val SEARCH_CHIP_TIMES = linkedMapOf("today" to "newer>1d", "week" to "newer>7d", "month" to "newer>30d", "year" to "newer>365d")
         private val SEARCH_TYPE_TOKENS = setOf(
             "image", "images", "img", "photo", "photos",
             "video", "videos", "movie", "movies",
