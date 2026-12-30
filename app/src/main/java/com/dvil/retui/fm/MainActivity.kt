@@ -83,6 +83,18 @@ open class MainActivity : Activity() {
     private enum class Screen { HOME, TREE }
     private enum class SortMode { NAME_ASC, NAME_DESC, MODIFIED_NEWEST, MODIFIED_OLDEST, SIZE_LARGEST, SIZE_SMALLEST, TYPE }
 
+    /** File type groups for icon colours and MC skin roles. Hue is used when the colour comes from the theme. */
+    private enum class FileKind(val label: String, val skinRole: String, val hue: Float, val contractKey: String) {
+        FOLDER("Folders", "directory", 215f, RetuiVisualContract.TYPE_FOLDER),
+        CODE("Code", "source", 28f, RetuiVisualContract.TYPE_CODE),
+        DOC("Docs & text", "doc", 330f, RetuiVisualContract.TYPE_DOC),
+        IMAGE("Images", "graph", 140f, RetuiVisualContract.TYPE_IMAGE),
+        ARCHIVE("Archives & backups", "archive", 275f, RetuiVisualContract.TYPE_ARCHIVE),
+        MEDIA("Audio & video", "media", 185f, RetuiVisualContract.TYPE_MEDIA),
+        APK("APKs", "executable", 85f, RetuiVisualContract.TYPE_APK),
+        OTHER("Other", "_default_", -1f, RetuiVisualContract.TYPE_OTHER)
+    }
+
     private data class ThemeColorBinding(
         val label: String,
         val key: String,
@@ -120,14 +132,22 @@ open class MainActivity : Activity() {
         val minBytes: Long? = null,
         val maxBytes: Long? = null,
         val modifiedAfter: Long? = null,
-        val modifiedBefore: Long? = null
+        val modifiedBefore: Long? = null,
+        /** The search as it was typed, for the history. */
+        val text: String? = null
     )
 
     private data class PaneState(
         var directory: File,
         val rows: ArrayList<FileEntry> = ArrayList(),
         var cursor: Int = 0,
-        var summary: String = ""
+        var summary: String = "",
+        /** The name filter the rows were built with. */
+        var filter: String = "",
+        /** Every row of a list that is not a plain folder, before the name filter. */
+        var unfiltered: List<FileEntry> = emptyList(),
+        /** Loads the list again; null for a plain folder. */
+        var reload: (() -> Unit)? = null
     )
 
     private data class NavigationSnapshot(
@@ -166,7 +186,14 @@ open class MainActivity : Activity() {
     private val folderCountCache = HashMap<String, Int>()
     /** Touch users never see the keyboard cursor in compact mode; it appears once a key is pressed. */
     private var cursorFromKeys = false
-    private var actionBarScreen: Screen? = null
+    private var actionBarKey: String? = null
+    /** Chip tokens at the start of the prompt, e.g. [search, image, >10MB]; free text follows them. */
+    private val chipTokens = ArrayList<String>()
+    private var chipPlace: File? = null
+    private var chipWatcherMuted = false
+    /** What is typed after the chips and the view it was typed in; the list filter is worked out from these two. */
+    private var promptText = ""
+    private var promptPlace = ""
     private var quickPreview: View? = null
     private var pendingListPosition: Pair<Int, Int>? = null
     private var setupOverlay: View? = null
@@ -174,7 +201,7 @@ open class MainActivity : Activity() {
     private var setupStep = 0
     private var setupFirstRun = false
     private var functionBar: LinearLayout? = null
-    private var commandLineView: TextView? = null
+    private var promptInput: EditText? = null
     private var showHidden = false
     private var contentHost: FrameLayout? = null
     private var leftFooterView: TextView? = null
@@ -312,7 +339,13 @@ open class MainActivity : Activity() {
     private var firstResume = true
     private var floatingWindow = false
     private var floatingFullscreen = false
-    private var fullscreenControl: FrameLayout? = null
+    private var fullscreenControl: View? = null
+    private var titleWhereView: TextView? = null
+    private var promptPathView: TextView? = null
+    private var statusKindView: TextView? = null
+    private var statusInfoView: TextView? = null
+    private var statusRightView: TextView? = null
+    private val roleColors = HashMap<String, Int>()
     private var fullscreenIcon: TextView? = null
     private var floatingPanel: FloatingFilesPanel? = null
     private var floatingHost: FrameLayout? = null
@@ -513,6 +546,7 @@ open class MainActivity : Activity() {
         }
         if (quickPreview != null) return dismissQuickPreview()
         paneDialog?.let { it.dismiss(); restoreAppearanceForm(); return }
+        if (chipTokens.isNotEmpty() || promptText.isNotEmpty()) return resetPrompt()
         if (selectedPaths.isNotEmpty() || shareSelectionMode) {
             closeShareSelection()
             return
@@ -675,7 +709,8 @@ open class MainActivity : Activity() {
         root.isFocusableInTouchMode = true
         root.clipChildren = false
         root.clipToPadding = false
-        root.setBackgroundColor(Color.TRANSPARENT)
+        val full = fullscreenMode()
+        root.setBackgroundColor(if (full) termPaper() else Color.TRANSPARENT)
         installWindowInsetsHandler(root)
 
         val main = LinearLayout(this)
@@ -683,25 +718,29 @@ open class MainActivity : Activity() {
         main.orientation = LinearLayout.VERTICAL
         main.clipChildren = false
         main.clipToPadding = false
-        main.setPadding(dp(2), 0, dp(2), dp(2))
-        main.setBackgroundColor(outputPanelColor or 0xff000000.toInt())
+        main.setBackgroundColor(termPaper())
         applyCrtForeground(main)
         val border = FrameLayout(this).apply {
-            background = workspaceFrameDrawable()
-            val edges = launcherFrameRuntime?.borderInsets ?: intArrayOf(0, 0, 0, 0)
-            // Leave the shared frame visible without painting over MC controls.
-            setPadding(max(dp(if (cyberdeckMode) 8 else 6), edges[0]), max(dp(18), edges[1]),
-                max(dp(6), edges[2]), max(dp(6), edges[3]))
+            when {
+                // Fullscreen is edge to edge; a floating window is one thin line, or the Launcher's frame when accepted.
+                full -> setPadding(0, 0, 0, 0)
+                launcherFrameRuntime?.active == true -> {
+                    background = workspaceFrameDrawable()
+                    val edges = launcherFrameRuntime?.borderInsets ?: intArrayOf(0, 0, 0, 0)
+                    setPadding(edges[0], edges[1], edges[2], edges[3])
+                }
+                else -> {
+                    val line = max(1, dp(1))
+                    background = GradientDrawable().apply { setColor(termPaper()); setStroke(line, termAccent()) }
+                    setPadding(line, line, line, line)
+                }
+            }
             addView(main, FrameLayout.LayoutParams(-1, -1))
         }
         workspaceBorder = border
-        val header = buildWorkspaceHeader(main)
-        val frame = FrameLayout(this).apply {
-            clipChildren = false
-            clipToPadding = false
-            addView(border, FrameLayout.LayoutParams(-1, -1).apply { topMargin = dp(10); bottomMargin = dp(2) })
-            addView(header, FrameLayout.LayoutParams(-1, dp(48)).apply { leftMargin = dp(12); rightMargin = dp(4); topMargin = -dp(14) })
-        }
+        val header = buildTitleBar()
+        main.addView(header, LinearLayout.LayoutParams(-1, dp(31)))
+        val frame = FrameLayout(this).apply { addView(border, FrameLayout.LayoutParams(-1, -1)) }
         workspaceFrame = frame
         val mainParams = FrameLayout.LayoutParams(-1, -1)
         applyMainMargins(mainParams)
@@ -765,8 +804,10 @@ open class MainActivity : Activity() {
         val workspaceParams = LinearLayout.LayoutParams(-1, 0, 1f)
         workspaceParams.topMargin = dp(1)
         main.addView(workspace, workspaceParams)
-        main.addView(buildCommandLine(), LinearLayout.LayoutParams(-1, dp(32)))
+        // Chips sit above the prompt, as suggestions do over the Launcher's command line.
         main.addView(buildFunctionBar(), LinearLayout.LayoutParams(-1, dp(64)))
+        main.addView(buildCommandLine(), LinearLayout.LayoutParams(-1, dp(34)))
+        main.addView(buildStatusLine(), LinearLayout.LayoutParams(-1, dp(21)))
         applyLayoutMode()
         renderJobPanel()
         return root
@@ -782,7 +823,7 @@ open class MainActivity : Activity() {
         menuBarView?.visibility = if (compact) View.GONE else View.VISIBLE
         selectionSurface?.let { surface ->
             // In compact mode selection actions sit above the command line, replacing the action bar.
-            surface.layoutParams = FrameLayout.LayoutParams(-1, dp(if (compact) 48 else 32), if (compact) Gravity.BOTTOM else Gravity.TOP)
+            surface.layoutParams = FrameLayout.LayoutParams(-1, dp(if (compact) 37 else 32), if (compact) Gravity.BOTTOM else Gravity.TOP)
         }
         updateFunctionBar()
     }
@@ -804,13 +845,14 @@ open class MainActivity : Activity() {
         val row = selectionBar ?: return
         updateFunctionBar()
         updateTermFooter()
+        updateStatusLine()
         row.removeAllViews()
         val hasWork = activeSearchCancellation != null || shareSelectionMode || activeArchive != null || pendingArchiveExtraction != null || selectedPaths.isNotEmpty() || pendingCopyPaths.isNotEmpty() || pendingMovePaths.isNotEmpty()
         row.visibility = if (hasWork && currentScreen == Screen.TREE) View.VISIBLE else View.GONE
         selectionSurface?.visibility = row.visibility
         if (compactLayout()) {
             functionBar?.visibility = if (row.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            rightListView?.setPadding(0, 0, 0, if (row.visibility == View.VISIBLE) dp(48) else 0)
+            rightListView?.setPadding(0, 0, 0, if (row.visibility == View.VISIBLE) dp(37) else 0)
         }
         if (!hasWork) {
             selectionScrollView?.scrollTo(0, 0)
@@ -851,7 +893,8 @@ open class MainActivity : Activity() {
         val count = label(countText, max(10, outputTextSizeSp - 2), true)
         count.gravity = Gravity.CENTER_VERTICAL
         count.setTextColor(moduleButtonTextColor)
-        row.addView(count, LinearLayout.LayoutParams(dp(selectionCountWidthDp()), -1))
+        // On phones the prompt reads "3 marked", so the row holds only chips.
+        if (!compactLayout() || selectedPaths.isEmpty() || shareSelectionMode) row.addView(count, LinearLayout.LayoutParams(dp(selectionCountWidthDp()), -1))
         if (shareSelectionMode) {
             if (selectedPaths.isNotEmpty()) addSelectionAction(row, "SHARE") { shareSelectedFiles() }
             return
@@ -867,6 +910,14 @@ open class MainActivity : Activity() {
                 addSelectionAction(row, "TRASH") { confirmBulkTrash() }
                 addSelectionAction(row, "SHARE") { shareSelectedFiles() }
                 addSelectionAction(row, "ZIP") { promptZipSelected() }
+                if (compactLayout()) {
+                    addSelectionAction(row, "RENAME") { if (selected.size == 1) promptRename(selected.first()) else promptBatchRename() }
+                    addSelectionAction(row, "DUPLICATE") { duplicateSelected() }
+                    addSelectionAction(row, "OPEN WITH") { withSelected("OPEN") { openFile(it) } }
+                    addSelectionAction(row, "PROPERTIES") { withSelected("PROPERTIES") { showProperties(it) } }
+                    addSelectionAction(row, "ALL") { selectVisible(false) }
+                    addSelectionAction(row, "INVERT") { selectVisible(true) }
+                }
             }
         } else if (pendingMovePaths.isNotEmpty()) {
             addSelectionAction(row, "MOVE HERE") { confirmMoveHere() }
@@ -879,11 +930,9 @@ open class MainActivity : Activity() {
 
     private fun addSelectionAction(parent: LinearLayout, text: String, action: () -> Unit) {
         if (compactLayout()) {
-            // The first child is the count label, so keys number from 1.
-            val key = termFunctionKey(parent.childCount, text.lowercase(Locale.US).replaceFirstChar { it.uppercase() }, fill = false)
-            key.contentDescription = text.lowercase(Locale.US)
-            key.setOnClickListener { action() }
-            parent.addView(key, LinearLayout.LayoutParams(-2, dp(28)).apply { leftMargin = dp(8) })
+            val chip = termChip(text.lowercase(Locale.US))
+            chip.setOnClickListener { action() }
+            parent.addView(chip, LinearLayout.LayoutParams(-2, dp(28)).apply { rightMargin = dp(6) })
             return
         }
         val button = label(text, max(9, outputTextSizeSp - 3), true)
@@ -991,6 +1040,10 @@ open class MainActivity : Activity() {
     }
 
     private fun applyMainMargins(params: FrameLayout.LayoutParams) {
+        if (fullscreenMode()) {
+            params.setMargins(0, systemInsetTop, 0, 0)
+            return
+        }
         params.setMargins(
             dp(8) + displayMarginLeftPx,
             // Floating chrome already reserves its header/gutter; avoid the legacy panel offset.
@@ -1014,60 +1067,63 @@ open class MainActivity : Activity() {
             displayMarginTopPx - dp(8) - displayMarginBottomPx
     }
 
-    private fun buildWorkspaceHeader(content: View): View = object : FrameLayout(this) {
-        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-            val bounds = android.graphics.Rect()
-            if (event.actionMasked == MotionEvent.ACTION_DOWN && content.getGlobalVisibleRect(bounds) &&
-                bounds.contains(event.rawX.toInt(), event.rawY.toInt())) return false
-            return super.dispatchTouchEvent(event)
+    /** One tmux-style line: name, view and path, then the window controls. */
+    private fun buildTitleBar(): View {
+        val column = LinearLayout(this)
+        column.orientation = LinearLayout.VERTICAL
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.gravity = Gravity.CENTER_VERTICAL
+        bar.setBackgroundColor(titleBgColor())
+        bar.setPadding(dp(8), 0, 0, 0)
+        bar.addView(termText("RE:TUI FM").apply {
+            setTextColor(titleTextColor())
+            setTypeface(typeface, Typeface.BOLD)
+            contentDescription = "RE:TUI FM window"
+        }, LinearLayout.LayoutParams(-2, -1))
+        val where = termText("", dim = true).apply {
+            ellipsize = TextUtils.TruncateAt.START
+            setPadding(dp(6), 0, dp(4), 0)
         }
-    }.apply {
-        fun tab(text: String, description: String, action: (() -> Unit)? = null): TextView =
-            label(text, launcherHeaderTextSizeSp, false).apply {
-                gravity = Gravity.CENTER
-                setPadding(dp(10), 0, dp(10), 0)
-                setTextColor(launcherHeaderTextColor)
-                contentDescription = description
-                val fill = GradientDrawable().apply {
-                    setColor(launcherHeaderColor)
-                    cornerRadius = dp(headerCornerRadiusDp).toFloat()
-                }
-                background = launcherFrameRuntime?.drawable(fill) ?: fill
-                action?.let { setOnClickListener { it() } }
-            }
-        addView(tab("RE:TUI FM", "RE:TUI FM window").apply { ellipsize = TextUtils.TruncateAt.END },
-            FrameLayout.LayoutParams(-2, dp(20), Gravity.LEFT).apply { topMargin = dp(14); rightMargin = dp(if (floatingWindow) 144 else 96) })
-        fun control(text: String, description: String, rightMargin: Int, action: () -> Unit): FrameLayout {
-            val target = FrameLayout(this@MainActivity).apply {
-                contentDescription = description
-                isFocusable = true
-                setOnClickListener { action() }
-                val icon = tab(text, description).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
-                if (rightMargin == 96) fullscreenIcon = icon
-                addView(icon,
-                    FrameLayout.LayoutParams(-1, dp(20)).apply { topMargin = dp(14) })
-            }
-            addView(target, FrameLayout.LayoutParams(dp(48), -1, Gravity.RIGHT).apply { this.rightMargin = dp(rightMargin) })
-            return target
+        titleWhereView = where
+        bar.addView(where, LinearLayout.LayoutParams(0, -1, 1f))
+        fun control(text: String, description: String, action: () -> Unit): TextView = termText(text).apply {
+            gravity = Gravity.CENTER
+            contentDescription = description
+            background = termPressable()
+            setOnClickListener { action() }
+            bar.addView(this, LinearLayout.LayoutParams(dp(42), -1))
         }
-        control("×", "Close RE:TUI FM", 48) { finish() }
-        control("?", "RE:TUI FM help", 0) { showHelpPopup() }
         if (floatingWindow) {
-            fullscreenControl = control("□", "Fullscreen RE:TUI FM", 96) {
+            val toggle = control("[□]", "Fullscreen RE:TUI FM") {
                 floatingFullscreen = !floatingFullscreen
                 themePrefs().edit().putBoolean("floating.fullscreen", floatingFullscreen).apply()
-                updateFullscreenControl()
                 configureWindow()
-                rootView?.requestApplyInsets()
-                floatingPanel?.fit()
+                refreshThemeUi()
             }
+            fullscreenControl = toggle
+            fullscreenIcon = toggle
             updateFullscreenControl()
+        }
+        control("[?]", "RE:TUI FM help") { showHelpPopup() }
+        control("[×]", "Close RE:TUI FM") { finish() }
+        column.addView(bar, LinearLayout.LayoutParams(-1, 0, 1f))
+        column.addView(termDivider(), LinearLayout.LayoutParams(-1, max(1, dp(1))))
+        updateTitleBar()
+        return column
+    }
+
+    private fun updateTitleBar() {
+        val where = titleWhereView ?: return
+        where.text = if (currentScreen == Screen.HOME) "─ home ─ ~" else {
+            val kind = termTabView?.text?.toString()?.removePrefix("‹")?.trim()?.lowercase(Locale.US) ?: "dir"
+            "─ $kind ─ ${termPathView?.text ?: tildePath(rightPane.directory)}"
         }
     }
 
     private fun updateFullscreenControl() {
         fullscreenControl?.contentDescription = if (floatingFullscreen) "Restore floating RE:TUI FM" else "Fullscreen RE:TUI FM"
-        fullscreenIcon?.text = if (floatingFullscreen) "▣" else "□"
+        fullscreenIcon?.text = if (floatingFullscreen) "[▣]" else "[□]"
     }
 
     private fun buildMenuBar(): View {
@@ -1084,23 +1140,67 @@ open class MainActivity : Activity() {
     }
 
     private fun buildCommandLine(): View {
-        val command = label("", max(11, outputTextSizeSp), false)
+        val command = EditText(this)
         command.id = R.id.fm_command_button
-        command.gravity = Gravity.CENTER_VERTICAL
-        command.setPadding(dp(10), 0, dp(8), 0)
-        command.setTextColor(inputTextColor)
-        command.setBackgroundColor(outputPanelColor)
-        commanderSkin?.style("core", "commandline")?.displayed?.let { styleCommanderText(command, it, background = true) }
-        command.contentDescription = "Open file command palette"
-        command.setOnClickListener { promptCommand() }
-        commandLineView = command
+        command.setSingleLine(true)
+        command.typeface = appTypeface ?: Typeface.MONOSPACE
+        command.setTextSize(scaledFontSp(max(11, outputTextSizeSp), fontScaleOffsetSp))
+        command.setTextColor(termInk())
+        command.setHintTextColor(termDim())
+        command.background = null
+        command.includeFontPadding = false
+        command.setPadding(dp(8), 0, dp(6), 0)
+        command.inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        command.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO or android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) command.textCursorDrawable = GradientDrawable().apply { setColor(termInk()); setSize(dp(8), dp(16)) }
+        commanderSkin?.style("core", "commandline")?.displayed?.let { styleCommanderText(command, it, background = false) }
+        command.contentDescription = "Command line"
+        // Not focusable until tapped, so the keyboard stays shut and hardware keys keep moving the list.
+        command.isFocusable = false
+        // A recreated window starts without chips, so Android must not put their text back on its own.
+        command.isSaveEnabled = false
+        command.setOnClickListener { focusPrompt() }
+        command.setOnEditorActionListener { _, _, _ -> runPrompt(); true }
+        command.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) = onPromptEdited(s?.toString().orEmpty())
+        })
+        promptInput = command
+        drawPrompt()
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
         val inset = max(1, dp(1))
-        row.background = GradientDrawable().apply { setColor(termPaper()); setStroke(inset, termLine()) }
-        row.setPadding(inset, inset, inset, inset)
-        row.addView(termInverted("$").apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }, LinearLayout.LayoutParams(dp(30), -1))
-        row.addView(command, LinearLayout.LayoutParams(0, -1, 1f))
+        // A line on top only: the prompt sits on the page like a shell line.
+        row.background = android.graphics.drawable.LayerDrawable(arrayOf(GradientDrawable().apply {
+            setColor(termPaper()); setStroke(inset, termLine())
+        })).apply { setLayerInset(0, -inset, 0, -inset, -inset) }
+        row.setPadding(dp(8), inset, dp(8), 0)
+        row.setOnClickListener { focusPrompt() }
+        val path = termText("", sizeSp = max(11, outputTextSizeSp)).apply {
+            setTextColor(promptTextColor())
+            ellipsize = TextUtils.TruncateAt.START
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        promptPathView = path
+        row.addView(path, LinearLayout.LayoutParams(-2, -1).apply { weight = 0f })
+        row.addView(termText(" $", sizeSp = max(11, outputTextSizeSp)).apply {
+            setTextColor(termAccent())
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(-2, -1))
+        row.addView(command, LinearLayout.LayoutParams(-2, -1))
+        val block = View(this).apply { setBackgroundColor(termInk()) }
+        val gap = View(this)
+        command.setOnFocusChangeListener { _, focused ->
+            block.visibility = if (focused) View.GONE else View.VISIBLE
+            gap.visibility = block.visibility
+            // While typing the field takes the whole line; a wrap-width field scrolls its last letters under the cursor.
+            command.layoutParams = LinearLayout.LayoutParams(if (focused) 0 else -2, -1, if (focused) 1f else 0f)
+            if (!focused) command.isFocusable = false
+        }
+        row.addView(block, LinearLayout.LayoutParams(dp(8), dp(16)))
+        row.addView(gap, LinearLayout.LayoutParams(0, 1, 1f))
         return row
     }
 
@@ -1116,8 +1216,10 @@ open class MainActivity : Activity() {
     private fun updateFunctionBar() {
         val bar = functionBar ?: return
         bar.removeAllViews()
+        actionBarKey = chipKey()
+        updatePromptHint()
         if (compactLayout()) {
-            buildActionBar(bar)
+            buildChipRow(bar)
             return
         }
         bar.visibility = View.VISIBLE
@@ -1148,41 +1250,215 @@ open class MainActivity : Activity() {
         }
     }
 
-    private fun buildActionBar(bar: LinearLayout) {
-        actionBarScreen = currentScreen
-        bar.layoutParams?.let { it.height = dp(40); bar.layoutParams = it }
+    /** The bottom chip row: root commands, then the next step of whatever chip the prompt holds. */
+    private fun buildChipRow(bar: LinearLayout) {
+        bar.layoutParams?.let { it.height = dp(37); bar.layoutParams = it }
         bar.setBackgroundColor(termPaper())
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
         row.gravity = Gravity.CENTER_VERTICAL
-        row.setPadding(dp(2), 0, dp(2), 0)
-        val home = currentScreen == Screen.HOME
-        val lastFolder = NavigationStateStore.last(themePrefs()) ?: homeDirectory()
-        val actions = if (home) listOf(
-            Triple("Browse", "Browse ${lastFolder.name.ifBlank { "storage" }}") { navigateMain(lastFolder) },
-            Triple("Places", "Places and bookmarks") { showPlacesMenu() },
-            Triple("Search", "Search all files") { promptSearch(null, "Search all storage") },
-            Triple("More", "More menus") { showMoreMenu() }
-        ) else listOf(
-            Triple("Places", "Places and bookmarks") { showPlacesMenu() },
-            Triple("Search", "Search this folder") { promptSearch(contentPane().directory, "Search current folder") },
-            Triple("Sort", "Sort order") { showSortMenu() },
-            Triple("New", "New folder or file") {
-                showActionMenu("New", listOf(
-                    "Folder" to { promptMkdir() },
-                    "Text file" to { promptNewTextFile() }
-                ))
-            },
-            Triple("More", "More menus") { showMoreMenu() }
-        )
-        actions.forEachIndexed { index, (text, description, action) ->
-            // Home keeps outlined buttons; inside folders the bar reads as MC function keys.
-            val button = if (home) termOutlineButton(text) else termFunctionKey(index + 1, text)
-            button.contentDescription = description
-            button.setOnClickListener { action() }
-            row.addView(button, LinearLayout.LayoutParams(0, dp(28), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
+        row.setPadding(dp(6), 0, dp(2), 0)
+        for ((text, action) in chipsForPrompt()) {
+            val chip = termChip(text)
+            chip.setOnClickListener { action() }
+            row.addView(chip, LinearLayout.LayoutParams(-2, dp(28)).apply { rightMargin = dp(6) })
         }
-        bar.addView(row, LinearLayout.LayoutParams(-1, -1))
+        bar.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(row, FrameLayout.LayoutParams(-2, -1))
+        }, LinearLayout.LayoutParams(-1, -1))
+    }
+
+    private fun termChip(text: String): TextView = label(text, max(9, outputTextSizeSp - 3), true).apply {
+        gravity = Gravity.CENTER
+        setTextColor(moduleButtonTextColor)
+        background = functionButtonBackground()
+        setPadding(dp(10), 0, dp(10), 0)
+        contentDescription = text
+    }
+
+    private fun chipKey(): String = "$currentScreen|$rightVirtualTitle|$chipTokens|${offersPastSearches()}|${OperationStore.active(this) != null}"
+
+    /** Earlier searches follow the type chips until something is typed. */
+    private fun offersPastSearches(): Boolean = chipTokens.singleOrNull() == "search" && promptText.isBlank()
+
+    private fun chipsForPrompt(): List<Pair<String, () -> Unit>> = when (chipTokens.firstOrNull()) {
+        null -> buildList {
+            if (OperationStore.active(this@MainActivity) != null) add("jobs" to { showOperationCenter() })
+            if (currentScreen == Screen.HOME) {
+                val lastFolder = NavigationStateStore.last(themePrefs()) ?: homeDirectory()
+                add("browse" to { navigateMain(lastFolder) })
+            }
+            if (currentScreen == Screen.TREE && rightVirtualTitle == "TRASH") add("empty trash" to { confirmEmptyTrash() })
+            for (root in listOf("places", "search", "sort", "new", "command")) add(root to { pushChip(root) })
+            add("settings" to { appearanceReturnForm = null; showSettingsMenu() })
+        }
+        "places" -> buildList {
+            for (entry in placeEntries(includeRecent = false)) {
+                if (entry.isTrashPlace) add("trash" to { resetPrompt(); showTrashContents() })
+                else entry.file?.takeIf { it.isDirectory }?.let { file -> add(entry.label.lowercase(Locale.US) to { choosePlace(entry.label, file) }) }
+            }
+            NavigationStateStore.recent(themePrefs()).forEach { file ->
+                val name = file.name.ifBlank { file.absolutePath }.lowercase(Locale.US)
+                if (none { it.first == name }) add(name to { choosePlace(name, file) })
+            }
+        }
+        "search" -> when (chipTokens.size) {
+            1 -> (listOf("any") + SEARCH_CHIP_TYPES).map { it to { pushChip(it) } } +
+                if (offersPastSearches()) pastSearches().map { query -> query to { resetPrompt(); runFind(searchRequestFromText(query), searchRoot()) } } else emptyList()
+            2 -> (listOf("any") + SEARCH_CHIP_SIZES.keys).map { it to { pushChip(it) } }
+            3 -> (listOf("any") + SEARCH_CHIP_TIMES.keys).map { it to { pushChip(it) } }
+            else -> listOf("go" to { runPrompt() })
+        }
+        "sort" -> sortOptions().map { (text, action) -> text.lowercase(Locale.US) to { resetPrompt(); action() } }
+        "new" -> listOf("folder" to { resetPrompt(); promptMkdir() }, "text file" to { resetPrompt(); promptNewTextFile() })
+        "command" -> PROMPT_COMMANDS.map { word -> word to { setPromptText("$word "); focusPrompt() } }
+        else -> emptyList()
+    }
+
+    private fun promptHint(): String = when {
+        selectedPaths.isNotEmpty() -> "${selectedPaths.size} marked"
+        currentScreen == Screen.HOME -> "search all storage"
+        else -> "filter by name"
+    }
+
+    private fun updatePromptHint() {
+        // A hint is measured even under text, so it would push the cursor away from the text.
+        promptInput?.hint = if (chipTokens.isEmpty() && promptText.isEmpty()) promptHint() else null
+    }
+
+    private fun chipPrefix(): String = if (chipTokens.isEmpty()) "" else chipTokens.joinToString(" ") + " "
+
+    /** Names the view on screen, so text typed in one view is not taken for a filter in the next. */
+    private fun placeKey(): String =
+        if (currentScreen == Screen.HOME) "home" else "$rightVirtualTitle|$activeProviderUri|${rightPane.directory.path}"
+
+    /** The filter the list has to show right now. */
+    private fun nameFilter(): String =
+        if (currentScreen == Screen.TREE) lineFilter(chipTokens, promptText, promptPlace, placeKey()) else ""
+
+    private fun setPromptText(free: String) {
+        promptText = free
+        promptPlace = placeKey()
+        drawPrompt()
+    }
+
+    /** Writes chips and text into the line; a rebuilt screen gets its line back this way. */
+    private fun drawPrompt() {
+        val input = promptInput ?: return
+        val prefix = chipPrefix()
+        val text = android.text.SpannableString(prefix + promptText)
+        if (prefix.isNotEmpty()) text.setSpan(android.text.style.ForegroundColorSpan(termAccent()), 0, prefix.length - 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        chipWatcherMuted = true
+        input.setText(text)
+        input.setSelection(text.length)
+        chipWatcherMuted = false
+        updatePromptHint()
+    }
+
+    /** Deleting into a chip removes the whole chip; plain text with no chip filters the open list. */
+    private fun onPromptEdited(text: String) {
+        if (chipWatcherMuted) return
+        val prefix = chipPrefix()
+        if (prefix.isNotEmpty() && !text.startsWith(prefix)) {
+            chipTokens.removeAt(chipTokens.lastIndex)
+            if (chipTokens.size < 2) chipPlace = null
+            setPromptText("")
+            updateFunctionBar()
+            return
+        }
+        promptText = text.removePrefix(prefix)
+        promptPlace = placeKey()
+        updatePromptHint()
+        applyNameFilter()
+        if (actionBarKey != chipKey()) updateFunctionBar()
+    }
+
+    /** Brings the list in step with the line after the line changed. */
+    private fun applyNameFilter() {
+        if (currentScreen != Screen.TREE || nameFilter() == rightPane.filter) return
+        rightPane.cursor = 0
+        if (rightVirtualTitle == null) reloadPane(rightPane) else showRows(rightPane.unfiltered)
+        renderPane(Panel.RIGHT)
+    }
+
+    /** Puts a trash, search, category, archive or provider list into the right pane, through the name filter. */
+    private fun showRows(rows: List<FileEntry>) {
+        rightPane.unfiltered = rows
+        rightPane.filter = nameFilter()
+        rightPane.rows.clear()
+        rightPane.rows += rowsNamed(rows, rightPane.filter) { row ->
+            row.label.takeIf { !row.isParent && (row.file != null || row.archivePath != null || row.providerItem != null) }
+        }
+    }
+
+    private fun pushChip(token: String) {
+        chipTokens += token
+        setPromptText("")
+        applyNameFilter()
+        updateFunctionBar()
+        if (token == "command" || chipTokens.firstOrNull() == "search" && chipTokens.size == 4) focusPrompt()
+    }
+
+    private fun choosePlace(name: String, dir: File) {
+        chipTokens.clear()
+        chipTokens += listOf("places", name.lowercase(Locale.US))
+        chipPlace = dir
+        setPromptText("")
+        navigateMain(dir)
+        updateFunctionBar()
+    }
+
+    private fun focusPrompt() {
+        val input = promptInput ?: return
+        input.isFocusableInTouchMode = true
+        input.requestFocus()
+        input.setSelection(input.text.length)
+        (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+            .showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun resetPrompt() {
+        chipTokens.clear()
+        chipPlace = null
+        setPromptText("")
+        applyNameFilter()
+        promptInput?.let { input ->
+            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                .hideSoftInputFromWindow(input.windowToken, 0)
+            input.clearFocus()
+        }
+        updateFunctionBar()
+    }
+
+    /** A search from the prompt covers the open folder, or all storage on home. */
+    private fun searchRoot(): File? = if (currentScreen == Screen.HOME) null else contentPane().directory
+
+    /** Enter on the prompt: search in the chosen place, run the built search, or run a file command. */
+    private fun runPrompt() {
+        val free = promptText.trim()
+        val tokens = chipTokens.toList()
+        val place = chipPlace
+        val root = searchRoot()
+        when (tokens.firstOrNull()) {
+            null -> if (currentScreen == Screen.HOME && free.isNotEmpty()) { resetPrompt(); runFind(searchRequestFromText(free), null) }
+                else promptInput?.let { (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(it.windowToken, 0) }
+            "places" -> if (place != null && free.isNotEmpty()) { resetPrompt(); runFind(searchRequestFromText(free), place) }
+            "search" -> {
+                val filters = listOfNotNull(
+                    tokens.getOrNull(1)?.takeIf { it != "any" },
+                    SEARCH_CHIP_SIZES[tokens.getOrNull(2)],
+                    SEARCH_CHIP_TIMES[tokens.getOrNull(3)]
+                )
+                if (free.isEmpty() && filters.isEmpty()) return
+                resetPrompt()
+                runFind(searchRequestFromText((listOf(free.ifEmpty { "*" }) + filters).joinToString(" ")), root)
+            }
+            "command" -> if (free.isNotEmpty()) {
+                resetPrompt()
+                CommandParser.parse(free).fold(::executeCommand) { showOutput("COMMAND", it.message ?: "Invalid command") }
+            }
+        }
     }
 
     private fun termOutlineButton(text: String): View = termText(text).apply {
@@ -1194,35 +1470,6 @@ open class MainActivity : Activity() {
         background = fill
         isClickable = true
         isFocusable = true
-    }
-
-    /** "1Open": the number in ink, the label as an inverted block, like MC's function key bar. */
-    private fun termFunctionKey(number: Int, text: String, fill: Boolean = true): View {
-        val key = LinearLayout(this)
-        key.orientation = LinearLayout.HORIZONTAL
-        key.isClickable = true
-        key.isFocusable = true
-        key.addView(termText("$number").apply { gravity = Gravity.CENTER; setPadding(0, 0, dp(2), 0) }, LinearLayout.LayoutParams(-2, -1))
-        val labelView = termInverted(text).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL; setPadding(dp(4), 0, dp(4), 0) }
-        labelView.background = android.graphics.drawable.StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_pressed), ColorDrawable(withAlpha(termInk(), 170)))
-            addState(intArrayOf(), ColorDrawable(termInk()))
-        }
-        labelView.isDuplicateParentStateEnabled = true
-        key.addView(labelView, if (fill) LinearLayout.LayoutParams(0, -1, 1f) else LinearLayout.LayoutParams(-2, -1))
-        return key
-    }
-
-    private fun showMoreMenu() {
-        showActionMenu("Menus", listOf(
-            "File" to { showFileMenu() },
-            "Selection" to { showEditMenu() },
-            "View" to { showViewMenu() },
-            "Command" to { showCommandMenu() },
-            "Options" to { showOptionsMenu() },
-            "Help" to { showHelpPopup() },
-            "Close RE:TUI FM" to { finish() }
-        ))
     }
 
     private fun runFunctionAction(number: Int) {
@@ -1280,11 +1527,11 @@ open class MainActivity : Activity() {
         val compact = panel == Panel.RIGHT && compactLayout()
         if (compact) {
             val inset = max(1, dp(1))
-            pane.background = termPanelDrawable()
-            pane.setPadding(inset, inset, inset, dp(4))
-            pane.addView(buildTermDirHeader(), LinearLayout.LayoutParams(-1, dp(26)))
+            pane.background = ColorDrawable(termPaper())
+            pane.setPadding(dp(4), 0, dp(4), 0)
+            pane.addView(buildTermDirHeader(), LinearLayout.LayoutParams(-1, dp(28)))
             pane.addView(termDivider(), LinearLayout.LayoutParams(-1, inset))
-            pane.addView(buildTermColumnHeader(), LinearLayout.LayoutParams(-1, dp(22)).apply { setMargins(dp(6), dp(4), dp(6), dp(2)) })
+            pane.addView(buildTermColumnHeader(), LinearLayout.LayoutParams(-1, dp(22)).apply { setMargins(dp(2), 0, dp(2), 0) })
             rightTitleView = null
             breadcrumbRow = null
         } else {
@@ -1320,6 +1567,7 @@ open class MainActivity : Activity() {
                 activePanel = Panel.RIGHT
                 rightPane.cursor = position
                 clampCursor(rightPane)
+                updateStatusLine()
                 val entry = rightPane.rows.getOrNull(position)
                 if (shareSelectionMode || selectedPaths.isNotEmpty()) {
                     entry?.let(::toggleSelection)
@@ -1343,7 +1591,7 @@ open class MainActivity : Activity() {
             rightListView = grid
             grid.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
                 val visible = right - left >= dp(240)
-                rightModifiedSortView?.visibility = if (visible) View.VISIBLE else View.GONE
+                rightModifiedSortView?.visibility = if (visible && (fullscreenMode() || !compactLayout())) View.VISIBLE else View.GONE
                 if (visible != showModifiedColumn) {
                     showModifiedColumn = visible
                     val first = grid.firstVisiblePosition
@@ -1391,7 +1639,7 @@ open class MainActivity : Activity() {
     private fun buildTermDirHeader(): View {
         val head = LinearLayout(this)
         head.orientation = LinearLayout.HORIZONTAL
-        val tab = termInverted("‹ DIR ")
+        val tab = termText("‹ DIR ").apply { setTextColor(termAccent()); setPadding(dp(4), 0, dp(4), 0) }
         tab.contentDescription = "Up one folder"
         tab.setOnClickListener { goParent() }
         head.addView(tab, LinearLayout.LayoutParams(-2, -1))
@@ -1410,9 +1658,7 @@ open class MainActivity : Activity() {
     private fun buildTermColumnHeader(): View {
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
-        bar.setBackgroundColor(termInk())
-        fun cell(text: String, gravity: Int) = termText(text).apply {
-            setTextColor(termPaper())
+        fun cell(text: String, gravity: Int) = termText(text, dim = true).apply {
             this.gravity = gravity or Gravity.CENTER_VERTICAL
             setPadding(dp(4), 0, dp(4), 0)
         }
@@ -1436,6 +1682,7 @@ open class MainActivity : Activity() {
             sortRightPane()
         }
         bar.addView(date, LinearLayout.LayoutParams(dp(TERM_DATE_DP), -1))
+        date.visibility = if (fullscreenMode()) View.VISIBLE else View.GONE
         rightNameSortView = name
         rightModifiedSortView = date
         updateSortButtons()
@@ -1599,17 +1846,17 @@ open class MainActivity : Activity() {
         return bar
     }
 
-    private fun showSortMenu() {
-        showActionMenu("Sort order", listOf(
-            "Name A–Z" to { rightSortMode = SortMode.NAME_ASC; sortRightPane() },
-            "Name Z–A" to { rightSortMode = SortMode.NAME_DESC; sortRightPane() },
-            "Newest first" to { rightSortMode = SortMode.MODIFIED_NEWEST; sortRightPane() },
-            "Oldest first" to { rightSortMode = SortMode.MODIFIED_OLDEST; sortRightPane() },
-            "Largest first" to { rightSortMode = SortMode.SIZE_LARGEST; sortRightPane() },
-            "Smallest first" to { rightSortMode = SortMode.SIZE_SMALLEST; sortRightPane() },
-            "File type" to { rightSortMode = SortMode.TYPE; sortRightPane() }
-        ))
-    }
+    private fun showSortMenu() = showActionMenu("Sort order", sortOptions())
+
+    private fun sortOptions(): List<Pair<String, () -> Unit>> = listOf(
+        "Name A–Z" to SortMode.NAME_ASC,
+        "Name Z–A" to SortMode.NAME_DESC,
+        "Newest first" to SortMode.MODIFIED_NEWEST,
+        "Oldest first" to SortMode.MODIFIED_OLDEST,
+        "Largest first" to SortMode.SIZE_LARGEST,
+        "Smallest first" to SortMode.SIZE_SMALLEST,
+        "File type" to SortMode.TYPE
+    ).map { (text, mode) -> text to { rightSortMode = mode; sortRightPane() } }
 
     private fun updateSortButtons() {
         // Faded labels vanish on the inverted header bar, so the active column is marked by its arrow alone.
@@ -1635,9 +1882,11 @@ open class MainActivity : Activity() {
 
     private fun sortRightPane() {
         themePrefs().edit().putString(PREF_RIGHT_SORT_MODE, rightSortMode.name).apply()
-        val sorted = sortedEntries(rightPane.rows)
-        rightPane.rows.clear()
-        rightPane.rows.addAll(sorted)
+        if (rightVirtualTitle == null) {
+            val sorted = sortedEntries(rightPane.rows)
+            rightPane.rows.clear()
+            rightPane.rows.addAll(sorted)
+        } else showRows(sortedEntries(rightPane.unfiltered))
         rightPane.cursor = 0
         updateSortButtons()
         renderPane(Panel.RIGHT)
@@ -1647,7 +1896,7 @@ open class MainActivity : Activity() {
         SortMode.values().firstOrNull { it.name == themePrefs().getString(PREF_RIGHT_SORT_MODE, null) }
             ?: SortMode.NAME_ASC
 
-    private fun copyPane(pane: PaneState) = PaneState(pane.directory, ArrayList(pane.rows), pane.cursor, pane.summary)
+    private fun copyPane(pane: PaneState) = pane.copy(rows = ArrayList(pane.rows))
 
     private fun captureNavigation() = NavigationSnapshot(
         currentScreen, copyPane(leftPane), copyPane(rightPane), activePanel, rightVirtualTitle,
@@ -1680,6 +1929,8 @@ open class MainActivity : Activity() {
             activeArchive = snapshot.archive
             archiveEntries = snapshot.archiveEntries
             archiveDirectory = snapshot.archiveDirectory
+            // The rows come back as they were left, so the text that filtered them comes back too.
+            setPromptText(rightPane.filter)
             contentHost?.removeAllViews()
             contentHost?.addView(buildTreePanes(), FrameLayout.LayoutParams(-1, -1))
             renderAll()
@@ -1738,6 +1989,8 @@ open class MainActivity : Activity() {
         contentHost?.addView(buildHomePage(), FrameLayout.LayoutParams(-1, -1))
     }
 
+    private fun fullscreenMode(): Boolean = !floatingWindow || floatingFullscreen
+
     private fun showTree(dir: File = rightPane.directory, recordHistory: Boolean = true) {
         if (recordHistory && currentScreen != Screen.TREE) rememberNavigation()
         currentScreen = Screen.TREE
@@ -1755,11 +2008,91 @@ open class MainActivity : Activity() {
 
     private fun termInk(): Int = outputTextColor or 0xff000000.toInt()
     private fun termPaper(): Int = outputPanelColor or 0xff000000.toInt()
-    private fun termDim(): Int = withAlpha(termInk(), 150)
-    private fun termLine(): Int = outputBorderColor
+    private fun termDim(): Int = Readability.ensureContrast(
+        Readability.flatten(role(RetuiVisualContract.TEXT_DIM) ?: withAlpha(termInk(), 150), termPaper()), termPaper(), Readability.TEXT
+    )
+    // A border sent fully transparent would leave boxes without lines; a faint ink line stands in.
+    private fun termLine(): Int = if (Color.alpha(outputBorderColor) >= 0x40) outputBorderColor else withAlpha(termInk(), 70)
 
-    private fun termPanelDrawable(): Drawable =
-        TermPanelDrawable(termPaper(), termLine(), max(1f, dpFloat(1f)), dpFloat(10f))
+    /** A Launcher contract role, only while Files follows the Launcher's colours. */
+    private fun role(key: String): Int? = if (usingLauncherPalette) roleColors[key]?.let { it or 0xff000000.toInt() } else null
+
+    private fun termAccent(): Int = role(RetuiVisualContract.ACCENT)
+        ?: listOf(inputTextColor, directoryTextColor).map { it or 0xff000000.toInt() }.firstOrNull { it != termInk() }
+            ?.let { Readability.ensureContrast(it, termPaper(), Readability.TEXT) }
+        ?: termInk()
+    private fun titleBgColor(): Int = role(RetuiVisualContract.TITLE_BG) ?: (headerPanelColor or 0xff000000.toInt())
+    private fun titleTextColor(): Int = role(RetuiVisualContract.TITLE_TEXT) ?: termAccent()
+    private fun cursorBgColor(): Int = role(RetuiVisualContract.CURSOR_BG) ?: termInk()
+    private fun cursorTextColor(): Int = role(RetuiVisualContract.CURSOR_TEXT) ?: termPaper()
+    // Marked rows carry a light tint of the selection colour; some themes use the same colour for selection and cursor.
+    private fun markedBgColor(): Int = Readability.soften(Readability.separate(selectionBgColor, termPaper(), 1.6), termPaper(), 1.6)
+    private fun markedTextColor(): Int = markedBgColor().let { ground ->
+        if (Readability.contrast(selectionTextColor, ground) >= Readability.TEXT) selectionTextColor
+        else Readability.ensureContrast(termInk(), ground, Readability.TEXT)
+    }
+    private fun statusBgColor(): Int = role(RetuiVisualContract.STATUS_BG) ?: termInk()
+    private fun statusTextColor(): Int = role(RetuiVisualContract.STATUS_TEXT) ?: termPaper()
+    private fun promptTextColor(): Int = role(RetuiVisualContract.PROMPT_TEXT) ?: themeTint(140f)
+
+    /** Reads the optional role keys from a Launcher payload, or the last saved ones; a new payload replaces them all. */
+    private fun loadRoleColors(prefs: SharedPreferences, intent: Intent?) {
+        roleColors.clear()
+        val payload = RetuiVisualContract.hasVisualPayload(intent)
+        val editor = if (payload) prefs.edit() else null
+        for (key in RetuiVisualContract.ROLE_KEYS) {
+            val stored = PREF_ROLE_PREFIX + key
+            val value = if (payload) {
+                intent?.extras?.takeIf { it.containsKey(key) }?.let { RetuiVisualContract.color(it, 0, key) }
+                    .also { if (it != null) editor?.putInt(stored, it) else editor?.remove(stored) }
+            } else if (prefs.contains(stored)) prefs.getInt(stored, 0) else null
+            value?.let { roleColors[key] = it }
+        }
+        editor?.apply()
+    }
+
+    /** Bottom line in inverse video: view, the item under the cursor, and its position. */
+    private fun buildStatusLine(): View {
+        val line = LinearLayout(this)
+        line.orientation = LinearLayout.HORIZONTAL
+        line.gravity = Gravity.CENTER_VERTICAL
+        line.setBackgroundColor(statusBgColor())
+        line.setPadding(dp(8), 0, dp(8), 0)
+        fun cell(bold: Boolean = false) = termText("").apply {
+            setTextColor(statusTextColor())
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+        }
+        statusKindView = cell(bold = true).also { line.addView(it, LinearLayout.LayoutParams(-2, -1)) }
+        statusInfoView = cell().apply { setPadding(dp(10), 0, dp(6), 0) }.also { line.addView(it, LinearLayout.LayoutParams(0, -1, 1f)) }
+        statusRightView = cell().apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }.also { line.addView(it, LinearLayout.LayoutParams(-2, -1)) }
+        updateStatusLine()
+        return line
+    }
+
+    private fun updateStatusLine() {
+        val kind = statusKindView ?: return
+        val info = statusInfoView ?: return
+        val right = statusRightView ?: return
+        if (currentScreen == Screen.HOME) {
+            val home = homeDirectory()
+            kind.text = "HOME"
+            info.text = "${home.list()?.count { showHidden || !it.startsWith(".") } ?: 0} items"
+            right.text = "${humanSize(home.freeSpace)} free"
+            return
+        }
+        kind.text = termTabView?.text?.toString()?.removePrefix("‹")?.trim() ?: "DIR"
+        val entries = rightPane.rows.filter { !it.isParent && !it.isSection && (it.file != null || it.archivePath != null || it.providerItem != null) }
+        val entry = rightPane.rows.getOrNull(rightPane.cursor)?.takeIf { it in entries }
+        info.text = when {
+            selectedPaths.isNotEmpty() -> "${selectedPaths.size} marked"
+            entry != null -> entry.label + " · " + if (entry.isDirectory) "<DIR>" else humanSize(entry.file?.length() ?: entry.size)
+            else -> tildePath(rightPane.directory)
+        }
+        right.text = if (entry != null) "${entries.indexOf(entry) + 1}/${entries.size}" else "${entries.size}"
+    }
+
+    private fun termPanelDrawable(legendPx: Float = 0f): Drawable =
+        TermPanelDrawable(termPaper(), termLine(), max(1f, dpFloat(1f)), if (legendPx > 0f) 0f else dpFloat(10f), legendPx)
 
     private fun termPressable(): Drawable = android.graphics.drawable.StateListDrawable().apply {
         addState(intArrayOf(android.R.attr.state_pressed), ColorDrawable(withAlpha(termInk(), 60)))
@@ -1773,35 +2106,31 @@ open class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         }
 
-    private fun termInverted(text: String): TextView = termText(text).apply {
-        gravity = Gravity.CENTER
-        setTextColor(termPaper())
-        setBackgroundColor(termInk())
-        // The terminal renderer floors widths to whole cells; the extra right padding keeps the last letter.
-        setPadding(dp(8), 0, dp(12), 0)
-    }
-
     private fun termDivider(): View = View(this).apply { setBackgroundColor(termLine()) }
 
     private fun termPanel(tab: String, sub: String = "", meta: String = ""): TermPanel {
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
-        root.background = termPanelDrawable()
+        // A box line with the title set into its top edge, like a terminal fieldset.
+        root.background = termPanelDrawable(dpFloat(10f))
         val inset = max(1, dp(1))
-        root.setPadding(inset, inset, inset, dp(6))
+        root.setPadding(inset, 0, inset, dp(4))
         val head = LinearLayout(this)
         head.orientation = LinearLayout.HORIZONTAL
-        val tabView = termInverted(tab)
+        head.setBackgroundColor(termPaper())
+        head.setPadding(dp(4), 0, dp(4), 0)
+        val tabView = termText(tab).apply { setTextColor(termAccent()) }
         head.addView(tabView, LinearLayout.LayoutParams(-2, -1))
-        val subView = termText(sub).apply { setPadding(dp(8), 0, dp(6), 0) }
-        head.addView(subView, LinearLayout.LayoutParams(0, -1, 1f))
-        val metaView = termText(meta, dim = true).apply { setPadding(dp(6), 0, dp(10), 0) }
+        val subView = termText(sub, dim = true).apply { setPadding(dp(8), 0, 0, 0) }
+        head.addView(subView, LinearLayout.LayoutParams(-2, -1))
+        val metaView = termText(meta, dim = true).apply { setPadding(dp(8), 0, 0, 0) }
         head.addView(metaView, LinearLayout.LayoutParams(-2, -1))
-        root.addView(head, LinearLayout.LayoutParams(-1, dp(24)))
-        root.addView(termDivider(), LinearLayout.LayoutParams(-1, inset))
+        if (sub.isEmpty()) subView.visibility = View.GONE
+        if (meta.isEmpty()) metaView.visibility = View.GONE
+        root.addView(head, LinearLayout.LayoutParams(-2, dp(20)).apply { leftMargin = dp(8) })
         val body = LinearLayout(this)
         body.orientation = LinearLayout.VERTICAL
-        body.setPadding(dp(8), dp(4), dp(8), 0)
+        body.setPadding(dp(8), 0, dp(8), 0)
         root.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
         return TermPanel(root, body, tabView, subView, metaView)
     }
@@ -1847,19 +2176,48 @@ open class MainActivity : Activity() {
     private fun termGlyph(glyph: String, dim: Boolean = false): TextView =
         glyphView(glyph, if (dim) termDim() else termInk(), max(12, outputTextSizeSp + 1))
 
+    private fun fileKind(name: String, directory: Boolean = false): FileKind {
+        if (directory) return FileKind.FOLDER
+        val lower = name.lowercase(Locale.US)
+        val ext = lower.substringAfterLast('.', "")
+        return when {
+            ext in KIND_ARCHIVE_EXTENSIONS || ext in BACKUP_EXTENSIONS -> FileKind.ARCHIVE
+            ext in KIND_IMAGE_EXTENSIONS -> FileKind.IMAGE
+            ext in KIND_MEDIA_EXTENSIONS -> FileKind.MEDIA
+            ext in APK_EXTENSIONS -> FileKind.APK
+            ext in CODE_EXTENSIONS -> FileKind.CODE
+            ext in DOCUMENT_EXTENSIONS || ext in TEXT_EXTENSIONS || lower in TEXT_FILE_NAMES -> FileKind.DOC
+            else -> FileKind.OTHER
+        }
+    }
+
     private fun nameGlyph(name: String, directory: Boolean = false): String {
         if (directory) return "\uF07B"
-        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+        val lower = name.lowercase(Locale.US)
+        val ext = lower.substringAfterLast('.', "")
         return when {
-            ext in setOf("jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "svg", "avif", "dng", "raw") -> "\uF03E"
-            ext in setOf("mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v", "ts") -> "\uF008"
-            ext in setOf("mp3", "flac", "ogg", "opus", "wav", "m4a", "aac", "amr", "mid") -> "\uF001"
-            ext == "apk" || ext == "apks" || ext == "xapk" -> "\uE70E"
-            ext in setOf("zip", "7z", "rar", "tar", "gz", "tgz", "xz", "bz2", "zst", "jar", "mcpack", "mcaddon") -> "\uF410"
+            ext in BACKUP_EXTENSIONS || lower.endsWith(".retui-backup.zip") -> "\uF1DA"
+            ext == "retui" -> "\uF120"
+            ext in FONT_EXTENSIONS -> "\uF031"
             ext == "pdf" -> "\uF1C1"
-            ext in setOf("txt", "md", "log", "csv", "doc", "docx", "odt", "rtf", "epub", "xls", "xlsx", "ppt", "pptx") -> "\uF0F6"
-            ext in setOf("kt", "java", "py", "js", "ts", "json", "xml", "html", "css", "sh", "c", "cpp", "h", "rs", "go", "yml", "yaml", "toml", "lua") -> "\uF121"
-            else -> "\uF15B"
+            ext == "md" || ext == "markdown" -> "\uF48A"
+            ext in setOf("doc", "docx", "odt", "rtf") -> "\uF1C2"
+            ext in setOf("xls", "xlsx", "ods", "csv", "tsv") -> "\uF1C3"
+            ext in setOf("ppt", "pptx", "odp") -> "\uF1C4"
+            ext in setOf("epub", "mobi", "azw3", "fb2", "cbz") -> "\uF02D"
+            ext in setOf("sh", "bash", "zsh", "fish") -> "\uF489"
+            ext in setOf("json", "toml", "yaml", "yml", "ini", "cfg", "conf", "properties", "env") -> "\uF013"
+            ext in setOf("db", "sqlite", "sql") -> "\uF1C0"
+            lower in TEXT_FILE_NAMES -> "\uF0F6"
+            else -> when (fileKind(name)) {
+                FileKind.IMAGE -> "\uF03E"
+                FileKind.MEDIA -> if (ext in VIDEO_EXTENSIONS) "\uF008" else "\uF001"
+                FileKind.APK -> "\uE70E"
+                FileKind.ARCHIVE -> "\uF410"
+                FileKind.CODE -> "\uF121"
+                FileKind.DOC -> "\uF0F6"
+                else -> "\uF15B"
+            }
         }
     }
 
@@ -1930,7 +2288,7 @@ open class MainActivity : Activity() {
             val name = if (folder == homeDirectory()) "~ (phone)" else folder.name.ifBlank { folder.absolutePath }
             val count = folder.list()?.count { showHidden || !it.startsWith(".") }
             val row = termRow(listOf(
-                termText("${index + 1}") to 26, termGlyph("\uF07B") to 22, termText(name) to 0,
+                termText("${index + 1}", dim = true) to 26, typedGlyph("\uF07B", FileKind.FOLDER) to 22, termText(name) to 0,
                 right(termText(count?.let(::compactCount) ?: "-")) to 52,
                 right(termText(shortDate(folder.lastModified()))) to 72
             )) { navigateMain(folder) }
@@ -1945,13 +2303,14 @@ open class MainActivity : Activity() {
         categoryCountViews.clear()
         categoryBarViews.clear()
         for (category in fileCategories) {
-            val bar = termText("", dim = true)
+            val kind = categoryKind(category.label)
+            val bar = termText("").apply { typeIconColor(kind)?.let(::setTextColor) }
             val count = termText(categoryCountCache[category.label]?.let(::compactCount) ?: "…").apply {
                 gravity = Gravity.END or Gravity.CENTER_VERTICAL
             }
             categoryBarViews[category.label] = bar
             categoryCountViews[category.label] = count
-            val row = termRow(listOf(termGlyph(category.glyph) to 22, termText(categoryTag(category)) to 36, bar to 0, count to 44)) { showCategoryFiles(category) }
+            val row = termRow(listOf(typedGlyph(category.glyph, kind) to 22, termText(categoryTag(category)) to 36, bar to 0, count to 44)) { showCategoryFiles(category) }
             row.contentDescription = category.label
             panel.body.addView(row)
         }
@@ -1980,7 +2339,7 @@ open class MainActivity : Activity() {
             block.contentDescription = "${storageRootLabel(root)}, ${humanSize(root.freeSpace)} free"
             block.setOnClickListener { navigateMain(root) }
             block.addView(termRow(listOf(termGlyph("\uF0A0") to 22, termText(storageRootLabel(root)) to 0), heightDp = 22))
-            block.addView(termText(termMeter(used, total, 12)), LinearLayout.LayoutParams(-1, dp(22)))
+            block.addView(termText(termMeter(used, total, 12)).apply { setTextColor(termAccent()) }, LinearLayout.LayoutParams(-1, dp(22)))
             block.addView(termText("${humanSize(used)} used / ${humanSize(total)}", dim = true), LinearLayout.LayoutParams(-1, dp(22)))
             panel.body.addView(block, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
         }
@@ -1990,7 +2349,7 @@ open class MainActivity : Activity() {
         val items = trashFileCount()
         trash.contentDescription = "Trash, $items items"
         trash.setOnClickListener { showRecentlyDeleted() }
-        trash.addView(termRow(listOf(termGlyph("\uF1F8") to 22, termText("Trash") to 0), heightDp = 22))
+        trash.addView(termRow(listOf(termGlyph("\uF1F8").apply { setTextColor(trashColor()) } to 22, termText("Trash") to 0), heightDp = 22))
         trash.addView(termText("$items items", dim = true), LinearLayout.LayoutParams(-1, dp(22)))
         panel.body.addView(trash, LinearLayout.LayoutParams(-1, -2))
         return panel.root
@@ -1999,7 +2358,8 @@ open class MainActivity : Activity() {
     private fun buildPlacesSection(): View {
         val panel = termPanel("PLACES", "bookmarks", "edit")
         (panel.tab.parent as View).apply {
-            background = termPressable()
+            // Keep the paper behind the title so the box line stays broken around it.
+            background = android.graphics.drawable.LayerDrawable(arrayOf(ColorDrawable(termPaper()), termPressable()))
             contentDescription = "Edit bookmarks"
             setOnClickListener { showBookmarkMenu() }
         }
@@ -2019,7 +2379,9 @@ open class MainActivity : Activity() {
             }
             val name = entry.label.removePrefix("Provider: ")
             val row = termRow(listOf(
-                termGlyph(placeGlyph(name, entry.isTrashPlace, file == null && uri != null)) to 26,
+                termGlyph(placeGlyph(name, entry.isTrashPlace, file == null && uri != null)).apply {
+                    if (entry.isTrashPlace) setTextColor(trashColor()) else typeIconColor(placeKind(name))?.let(::setTextColor)
+                } to 26,
                 termText(name) to 0,
                 termText(path, dim = true).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL } to 150
             ), action = action)
@@ -2040,16 +2402,38 @@ open class MainActivity : Activity() {
                 fun right(view: TextView) = view.apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
                 for ((file, uri) in files) {
                     val row = termRow(listOf(
-                        termGlyph(nameGlyph(file.name)) to 26, termText(file.name) to 0,
+                        typedGlyph(nameGlyph(file.name), fileKind(file.name)) to 26,
+                        termText(file.name) to 0,
                         right(termText(humanSize(file.length()))) to 64,
                         right(termText(shortDate(file.lastModified()))) to 64
                     )) { openFile(file, uri) }
                     row.contentDescription = "Open ${file.name}"
                     panel.body.addView(row)
                 }
+                // The page ends on whole rows: drop the newest-list rows that would only show in part.
+                panel.body.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+                    override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
+                        v.removeOnLayoutChangeListener(this)
+                        v.post { trimNewestRows(panel) }
+                    }
+                })
             }
         }.start()
         return panel.root
+    }
+
+    private fun trimNewestRows(panel: TermPanel) {
+        val scroll = generateSequence(panel.root.parent) { it.parent }.filterIsInstance<ScrollView>().firstOrNull() ?: return
+        var overflow = (scroll.getChildAt(0)?.height ?: return) - scroll.height
+        var shown = panel.body.childCount
+        for (index in panel.body.childCount - 1 downTo 1) {
+            if (overflow <= 0) break
+            val row = panel.body.getChildAt(index)
+            overflow -= row.height
+            row.visibility = View.GONE
+            shown--
+        }
+        panel.meta.text = "0:$shown"
     }
 
     /** Newest visible files across storage, straight from MediaStore so it stays cheap. */
@@ -2087,7 +2471,7 @@ open class MainActivity : Activity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode != KeyEvent.KEYCODE_BACK) cursorFromKeys = true
-        if (paneDialog == null && handleHardwareKey(event.keyCode, event)) return true
+        if (paneDialog == null && promptInput?.hasFocus() != true && handleHardwareKey(event.keyCode, event)) return true
         return super.dispatchKeyEvent(event)
     }
 
@@ -2140,7 +2524,7 @@ open class MainActivity : Activity() {
                 true
             }
             KeyEvent.KEYCODE_SLASH -> {
-                promptCommand()
+                pushChip("command")
                 true
             }
             else -> false
@@ -2204,6 +2588,12 @@ open class MainActivity : Activity() {
         renderAll()
     }
 
+    /** Loads the open list again; trash, search results, categories, archives and provider folders stay open. */
+    private fun refreshList() {
+        val reload = rightPane.reload
+        if (currentScreen == Screen.TREE && reload != null) reload() else reloadAll()
+    }
+
     private fun reloadPane(pane: PaneState) {
         folderCountCache.clear()
         val dir = pane.directory
@@ -2211,7 +2601,9 @@ open class MainActivity : Activity() {
         // A storage root's parent (e.g. /storage/emulated) is unreadable on Android; Home is the way up.
         if (!isStorageRoot(dir)) pane.rows.add(FileEntry(dir.parentFile, "/..", true, true))
         val children = dir.listFiles()
-        val files = children?.filter { showHidden || !it.name.startsWith(".") }.orEmpty()
+        pane.reload = null
+        pane.filter = if (pane === rightPane) nameFilter() else ""
+        val files = rowsNamed(children?.filter { showHidden || !it.name.startsWith(".") }.orEmpty(), pane.filter) { it.name }
         val sorted = if (pane === rightPane) sortedFiles(files) else files.sortedWith(
             compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.US) }
         )
@@ -2220,7 +2612,7 @@ open class MainActivity : Activity() {
             pane.rows.add(FileEntry(file, file.name, file.isDirectory))
         }
         if (visible.size > MAX_ROWS) pane.rows.add(FileEntry(null, "Showing first $MAX_ROWS items. Refine this folder or search.", false))
-        if (children == null) pane.rows.add(FileEntry(null, "Folder unavailable. Open File > Storage access.", false))
+        if (children == null) pane.rows.add(FileEntry(null, "Folder unavailable. Open ${storageAccessMenu()}.", false))
         pane.summary = summarizeRows(pane.rows)
         if (pane.cursor >= pane.rows.size) pane.cursor = max(0, pane.rows.size - 1)
         if (pane.cursor < 0) pane.cursor = 0
@@ -2318,8 +2710,8 @@ open class MainActivity : Activity() {
         }
         rightVirtualTitle = category.label.uppercase(Locale.US)
         rightPane.directory = homeDirectory()
-        rightPane.rows.clear()
-        rightPane.rows.addAll(sortedEntries(rows))
+        showRows(sortedEntries(rows))
+        rightPane.reload = { showCategoryFiles(category, recordHistory = false) }
         rightPane.cursor = 0
         rightPane.summary = summarizeRows(rows, includeSize = false)
         activePanel = Panel.RIGHT
@@ -2467,8 +2859,8 @@ open class MainActivity : Activity() {
         rightVirtualTitle = "TRASH"
         activeCategory = null
         rightPane.directory = homeDirectory()
-        rightPane.rows.clear()
-        rightPane.rows.addAll(sortedEntries(if (items.isEmpty()) listOf(FileEntry(null, "Trash is empty", false)) else items))
+        showRows(sortedEntries(if (items.isEmpty()) listOf(FileEntry(null, "Trash is empty", false)) else items))
+        rightPane.reload = { showTrashContents(recordHistory = false) }
         rightPane.cursor = 0
         rightPane.summary = summarizeRows(items)
         activePanel = Panel.RIGHT
@@ -2498,8 +2890,12 @@ open class MainActivity : Activity() {
         }
         renderBreadcrumbs()
         updateTermHeader()
-        if (compactLayout() && actionBarScreen != currentScreen) updateFunctionBar()
-        commandLineView?.text = if (currentScreen == Screen.HOME) "cd · ls · find · open" else "${tildePath(rightPane.directory)}  › command…"
+        // Text typed in another view is dropped, as it no longer filters anything.
+        if (chipTokens.isEmpty() && promptText.isNotEmpty() && promptPlace != placeKey()) setPromptText("")
+        if (actionBarKey != chipKey()) updateFunctionBar()
+        promptPathView?.text = if (currentScreen == Screen.HOME) "~" else tildePath(rightPane.directory).let { if (it.length > 28) "…" + it.takeLast(27) else it }
+        updateTitleBar()
+        updateStatusLine()
     }
 
     private fun renderActivePane() {
@@ -2531,6 +2927,8 @@ open class MainActivity : Activity() {
         if (panel == Panel.RIGHT) {
             updateTermFooter()
             updateTermHeader()
+            updateTitleBar()
+            updateStatusLine()
         }
     }
 
@@ -2588,6 +2986,8 @@ open class MainActivity : Activity() {
         cell.addView(size, LinearLayout.LayoutParams(dp(TERM_SIZE_DP), -1))
         val date = termText("").apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; setPadding(0, 0, dp(4), 0) }
         cell.addView(date, LinearLayout.LayoutParams(dp(TERM_DATE_DP), -1))
+        // The floating window gives the width to names; fullscreen keeps the date.
+        date.visibility = if (fullscreenMode()) View.VISIBLE else View.GONE
         cell.layoutParams = AbsListView.LayoutParams(-1, dp(TERM_ROW_DP))
         cell.tag = CompactRowHolder(mark, icon, name, size, date)
         return cell
@@ -2597,10 +2997,19 @@ open class MainActivity : Activity() {
         val marked = (entry.archivePath ?: entry.file?.absolutePath) in selectedPaths
         val cursor = pendingCopyPaths.isEmpty() && pendingMovePaths.isEmpty() &&
             cursorFromKeys && showRightCursorHighlight && activePanel == Panel.RIGHT && index == rightPane.cursor
-        val selected = marked || selectedPaths.isEmpty() && cursor
+        val selected = marked || cursor
         val message = entry.file == null && entry.providerItem == null && entry.archivePath == null && !entry.isParent
-        val color = if (message) termDim() else rowTextColor(selected, entry.isDirectory)
-        cell.background = if (selected) ColorDrawable(selectionBgColor or 0xff000000.toInt()) else termPressable()
+        val color = when {
+            message -> termDim()
+            cursor -> cursorTextColor()
+            marked -> markedTextColor()
+            else -> rowTextColor(false, entry.isDirectory)
+        }
+        cell.background = when {
+            cursor -> ColorDrawable(cursorBgColor())
+            marked -> ColorDrawable(markedBgColor())
+            else -> termPressable()
+        }
         val holder = cell.tag as CompactRowHolder
         holder.mark.text = if (marked) "*" else ""
         holder.icon.text = if (entry.isSection || message) "" else entryGlyph(entry)
@@ -2620,7 +3029,10 @@ open class MainActivity : Activity() {
         val modified = entry.file?.lastModified() ?: entry.providerItem?.modified ?: entry.modified
         holder.date.text = if (entry.isParent) "" else shortDate(modified)
         listOf(holder.mark, holder.icon, holder.label, holder.size).forEach { it.setTextColor(color) }
-        holder.date.setTextColor(if (selected) selectionTextColor else withAlpha(color, 170))
+        holder.date.setTextColor(if (selected) color else termDim())
+        if (!selected && !message && !entry.isParent && !entry.isSection) {
+            typeIconColor(entry.label, entry.isDirectory)?.let(holder.icon::setTextColor)
+        }
         commanderFileStyle(entry, marked, cursor)?.let { style ->
             cell.setBackgroundColor(style.background)
             listOf(holder.mark, holder.label, holder.size, holder.date).forEach { styleCommanderText(it, style) }
@@ -2910,9 +3322,9 @@ open class MainActivity : Activity() {
         activeProviderUri = uri
         rightVirtualTitle = "PROVIDER: ${backend.displayName}"
         rightPane.directory = homeDirectory()
-        rightPane.rows.clear()
+        val rows = ArrayList<FileEntry>()
         backend.parent(uri)?.let { parent ->
-            rightPane.rows += FileEntry(
+            rows += FileEntry(
                 file = null,
                 label = "..",
                 isDirectory = true,
@@ -2922,7 +3334,7 @@ open class MainActivity : Activity() {
                 providerRootUri = providerRoot
             )
         }
-        rightPane.rows += backend.list(uri).take(MAX_ROWS).map { item ->
+        rows += backend.list(uri).take(MAX_ROWS).map { item ->
             FileEntry(
                 file = null,
                 label = item.name,
@@ -2933,9 +3345,11 @@ open class MainActivity : Activity() {
                 providerRootUri = providerRoot
             )
         }
-        if (rightPane.rows.isEmpty()) rightPane.rows += FileEntry(null, "Provider folder is empty or unavailable", false)
+        if (rows.isEmpty()) rows += FileEntry(null, "Provider folder is empty or unavailable", false)
+        showRows(rows)
+        rightPane.reload = { showProviderDirectory(uri, providerRoot, recordHistory = false) }
         rightPane.cursor = 0
-        rightPane.summary = summarizeRows(rightPane.rows)
+        rightPane.summary = summarizeRows(rows)
         activePanel = Panel.RIGHT
         showRightCursorHighlight = true
         renderPane(Panel.LEFT)
@@ -3109,16 +3523,18 @@ open class MainActivity : Activity() {
         rightVirtualTitle = archive.name + "!/" + directory
         activeCategory = null
         rightPane.directory = archive.parentFile ?: homeDirectory()
-        rightPane.rows.clear()
+        val rows = ArrayList<FileEntry>()
         if (directory.isNotEmpty()) {
-            rightPane.rows += FileEntry(null, "..", true, isParent = true, archivePath = ArchiveExtractor.parent(directory))
+            rows += FileEntry(null, "..", true, isParent = true, archivePath = ArchiveExtractor.parent(directory))
         }
-        rightPane.rows += children.take(MAX_ROWS).map {
+        rows += children.take(MAX_ROWS).map {
             FileEntry(null, it.path.substringAfterLast('/'), it.isDirectory, archivePath = it.path, size = it.size, modified = it.modified)
         }
-        if (rightPane.rows.isEmpty()) rightPane.rows += FileEntry(null, "Archive is empty", false)
+        if (rows.isEmpty()) rows += FileEntry(null, "Archive is empty", false)
+        showRows(rows)
+        rightPane.reload = { openArchive(archive, directory, recordHistory = false) }
         rightPane.cursor = 0
-        rightPane.summary = summarizeRows(rightPane.rows)
+        rightPane.summary = summarizeRows(rows)
         activePanel = Panel.RIGHT
         showRightCursorHighlight = true
         renderPane(Panel.LEFT)
@@ -3309,7 +3725,7 @@ open class MainActivity : Activity() {
         val hintView = label(hint, max(10, outputTextSizeSp - 2), false)
         hintView.setPadding(dp(8), 0, dp(8), 0)
         hintView.gravity = Gravity.CENTER_VERTICAL
-        hintView.setTextColor(withAlpha(outputTextColor, 150))
+        hintView.setTextColor(termDim())
         onHintClick?.let { action -> hintView.setOnClickListener { action(hintView) } }
         window.addView(hintView, LinearLayout.LayoutParams(-1, dp(22)))
 
@@ -3349,7 +3765,7 @@ open class MainActivity : Activity() {
         stage.setOnClickListener { dismissQuickPreview(); openFile(file, contentUri) }
         val loading = label("loading…", outputTextSizeSp, false)
         loading.gravity = Gravity.CENTER
-        loading.setTextColor(withAlpha(outputTextColor, 170))
+        loading.setTextColor(Readability.ensureContrast(termDim(), Color.BLACK, Readability.TEXT))
         stage.addView(loading, FrameLayout.LayoutParams(-1, -1))
         val image = ImageView(this)
         image.scaleType = ImageView.ScaleType.FIT_CENTER
@@ -3362,8 +3778,11 @@ open class MainActivity : Activity() {
             BitmapFactory.decodeFile(file.absolutePath, bounds)
             if (bounds.outWidth > 0) dimensions = arrayOf("${bounds.outWidth}x${bounds.outHeight}")
         }
-        val scrim = showPreviewWindow(file.name, stage, previewDetails(file, *dimensions), "$ tap the preview to open with…", listOf(
-            "OPEN WITH" to { dismissQuickPreview(); openFile(file, contentUri) },
+        val apk = file.extension.equals("apk", ignoreCase = true)
+        if (apk) apkSummary(file)?.let { dimensions = arrayOf(it) }
+        val scrim = showPreviewWindow(file.name, stage, previewDetails(file, *dimensions),
+            if (apk) "$ tap the preview to install…" else "$ tap the preview to open with…", listOf(
+            (if (apk) "INSTALL" else "OPEN WITH") to { dismissQuickPreview(); openFile(file, contentUri) },
             "SHARE" to { dismissQuickPreview(); shareFile(file) },
             "CLOSE" to { dismissQuickPreview() }
         )) ?: return
@@ -3387,7 +3806,7 @@ open class MainActivity : Activity() {
         val markdown = file.extension.equals("md", ignoreCase = true) || file.extension.equals("markdown", ignoreCase = true)
         val body = android.text.SpannableStringBuilder()
         val gutter = lines.size.toString().length
-        val numberColor = withAlpha(outputTextColor, 100)
+        val numberColor = termDim()
         lines.forEachIndexed { index, line ->
             val numberStart = body.length
             body.append((index + 1).toString().padStart(gutter)).append("  ")
@@ -3409,7 +3828,7 @@ open class MainActivity : Activity() {
         content.setTextIsSelectable(true)
         content.setPadding(dp(8), dp(8), dp(8), dp(8))
         val stage = ScrollView(this)
-        stage.setBackgroundColor(0xff000000.toInt())
+        stage.setBackgroundColor(termPaper())
         stage.isFillViewport = true
         val holder = FrameLayout(this)
         stage.addView(holder, FrameLayout.LayoutParams(-1, -2))
@@ -3462,13 +3881,27 @@ open class MainActivity : Activity() {
             return
         }
         if (trimmed.startsWith("#") || trimmed.startsWith("//") || trimmed.startsWith(";") || trimmed.startsWith("<!--")) {
-            color(0, line.length, withAlpha(outputTextColor, 110))
+            color(0, line.length, termDim())
             return
         }
         PREVIEW_TAG.findAll(line).forEach { color(it.range.first, it.range.last + 1, keyColor) }
         PREVIEW_STRING.findAll(line).forEach { color(it.range.first, it.range.last + 1, stringColor) }
         PREVIEW_JSON_KEY.find(line)?.let { color(it.groups[1]!!.range.first, it.groups[1]!!.range.last + 1, keyColor) }
             ?: PREVIEW_KEY.find(line)?.let { color(it.groups[1]!!.range.first, it.groups[1]!!.range.last + 1, keyColor) }
+    }
+
+    /** "Name 1.2.3" read from an APK that is not installed; null when Android cannot parse it. */
+    private fun apkSummary(file: File): String? = try {
+        @Suppress("DEPRECATION")
+        packageManager.getPackageArchiveInfo(file.absolutePath, 0)?.let { info ->
+            info.applicationInfo?.let { app ->
+                app.sourceDir = file.absolutePath
+                app.publicSourceDir = file.absolutePath
+                listOfNotNull(app.loadLabel(packageManager).toString(), info.versionName).joinToString(" ")
+            }
+        }
+    } catch (_: Exception) {
+        null
     }
 
     private fun dismissQuickPreview() {
@@ -4529,11 +4962,7 @@ open class MainActivity : Activity() {
             "SIZE > 10M" to "size>10M",
             "NEWER 7D" to "newer>7d"
         )) {
-            val chip = label(caption, max(9, outputTextSizeSp - 3), true)
-            chip.gravity = Gravity.CENTER
-            chip.setTextColor(moduleButtonTextColor)
-            chip.background = functionButtonBackground()
-            chip.setPadding(dp(10), 0, dp(10), 0)
+            val chip = termChip(caption)
             chip.contentDescription = "Search filter $caption"
             chip.setOnClickListener {
                 if (token == null) input.requestFocus()
@@ -4584,55 +5013,14 @@ open class MainActivity : Activity() {
         showActionMenu("Search root", items)
     }
 
+    private fun pastSearches(): List<String> = readSearches(themePrefs().getString(PREF_SEARCH_HISTORY, "").orEmpty())
+
     private fun rememberSearchQuery(query: String) {
-        val values = themePrefs().getString(PREF_SEARCH_HISTORY, "").orEmpty()
-            .lineSequence()
-            .map(String::trim)
-            .filter(String::isNotEmpty)
-            .filterNot { it == query }
-            .toMutableList()
-        values.add(0, query)
-        themePrefs().edit().putString(PREF_SEARCH_HISTORY, values.take(10).joinToString("\n")).apply()
+        themePrefs().edit().putString(PREF_SEARCH_HISTORY, addSearch(pastSearches(), query).joinToString("\n")).apply()
     }
 
     private fun showSearchHistory(root: File?) {
-        val items = themePrefs().getString(PREF_SEARCH_HISTORY, "").orEmpty()
-            .lineSequence()
-            .map(String::trim)
-            .filter(String::isNotEmpty)
-            .map { query -> query to { runFind(searchRequestFromText(query), root) } }
-            .toList()
-        showActionMenu("Search history", items)
-    }
-
-    private fun promptCommand() {
-        val panel = dialogPanel("COMMAND")
-        val input = EditText(this).apply {
-            setSingleLine(true)
-            typeface = appTypeface
-            setTextColor(inputTextColor)
-            setHintTextColor(withAlpha(inputTextColor, 145))
-            setTextSize(scaledFontSp(inputFontSizeSp, fontScaleOffsetSp))
-            setPadding(dp(8), 0, dp(8), 0)
-            background = addressDrawable()
-            hint = "find, cd, open, copy, move, trash..."
-        }
-        panel.addView(input, LinearLayout.LayoutParams(-1, dp(48)))
-        val help = label("Commands are local and guarded; shell syntax is disabled.", max(9, outputTextSizeSp - 3), false)
-        help.setSingleLine(false)
-        help.setTextColor(withAlpha(outputTextColor, 175))
-        panel.addView(help, LinearLayout.LayoutParams(-1, dp(34)))
-        lateinit var dialog: PaneDialog
-        val buttons = dialogButtonRow()
-        addDialogButton(buttons, "CANCEL") { dialog.dismiss() }
-        addDialogButton(buttons, "RUN") {
-            val command = input.text.toString().trim()
-            val result = CommandParser.parse(command)
-            dialog.dismiss()
-            result.fold(::executeCommand) { showOutput("COMMAND", it.message ?: "Invalid command") }
-        }
-        panel.addView(buttons, LinearLayout.LayoutParams(-1, dp(48)))
-        dialog = showDialogPanel(panel, input)
+        showActionMenu("Search history", pastSearches().map { query -> query to { runFind(searchRequestFromText(query), root) } })
     }
 
     private fun executeCommand(command: FmCommand) {
@@ -4651,6 +5039,7 @@ open class MainActivity : Activity() {
             is FmCommand.Extract -> extractFromCommand(command)
             is FmCommand.Favorite -> favoriteFromCommand(command)
             FmCommand.Recent -> showRecentMenu()
+            FmCommand.Refresh -> refreshList()
             FmCommand.Help -> showHelpPopup()
         }
     }
@@ -4776,9 +5165,13 @@ open class MainActivity : Activity() {
         }
         val scope = FilesNavigationContract.searchScope(root, storageRoots())
         val displayRoot = root ?: scope.roots.firstOrNull() ?: homeDirectory()
+        fun show(rows: List<FileEntry>) {
+            showFindRows(label, displayRoot, rows)
+            rightPane.reload = { runFind(request, root, recordHistory = false) }
+        }
         if (scope.roots.isEmpty()) {
             if (recordHistory) rememberNavigation()
-            showFindRows(label, displayRoot, listOf(FileEntry(null, "No readable storage found. Open File > Storage access.", false)))
+            show(listOf(FileEntry(null, "No readable storage found. Open ${storageAccessMenu()}.", false)))
             return
         }
         val loadVersion = ++findVersion
@@ -4787,8 +5180,9 @@ open class MainActivity : Activity() {
         activeSearchCancellation = cancellation
         searchScanned = 0
         if (recordHistory) rememberNavigation()
-        showFindRows(label, displayRoot, listOf(FileEntry(null, "Searching for $label...", false)))
-        if (recordHistory) rememberSearchQuery(label)
+        show(listOf(FileEntry(null, "Searching for $label...", false)))
+        // The label rounds sizes, so the history keeps the search as it was typed.
+        if (recordHistory) rememberSearchQuery(request.text ?: label)
         updateSelectionBar()
         Toast.makeText(this, "Searching...", Toast.LENGTH_SHORT).show()
         Thread {
@@ -4814,18 +5208,14 @@ open class MainActivity : Activity() {
                     if (scope.skippedRoots > 0) rows.add(FileEntry(null, "${scope.skippedRoots} storage location(s) could not be searched.", false))
                     if (result.files.isEmpty() && result.inaccessibleRoots > 0) rows.add(FileEntry(null, "Folders Android protects, like Android/data, were not searched.", false))
                     if (result.cancelled) rows.add(FileEntry(null, "Search cancelled after ${result.scanned} items.", false))
-                    showFindRows(
-                        label,
-                        displayRoot,
-                        rows
-                    )
+                    show(rows)
                 }
             }
         }.start()
     }
 
     private fun searchRequestFromText(text: String): SearchRequest {
-        return searchRequestFromParts(splitCommand(text))
+        return searchRequestFromParts(splitCommand(text)).copy(text = text.trim())
     }
 
     private fun searchRequestFromParts(parts: List<String>): SearchRequest {
@@ -4851,12 +5241,13 @@ open class MainActivity : Activity() {
         val name = request.nameTerm ?: "*"
         val type = request.typeTerm
         val terms = if (type.isNullOrBlank()) request.nameTerm.orEmpty() else "$name $type"
+        fun typed(age: String) = request.text?.split(' ')?.lastOrNull { it.startsWith("$age>", true) } ?: age
         return listOfNotNull(
             terms.takeIf { it.isNotBlank() },
             request.minBytes?.let { "size>${humanSize(it - 1)}" },
             request.maxBytes?.let { "size<${humanSize(it + 1)}" },
-            request.modifiedAfter?.let { "newer" },
-            request.modifiedBefore?.let { "older" }
+            request.modifiedAfter?.let { typed("newer") },
+            request.modifiedBefore?.let { typed("older") }
         ).joinToString(" ")
     }
 
@@ -4933,8 +5324,7 @@ open class MainActivity : Activity() {
         }
         rightVirtualTitle = "SEARCH: $query"
         rightPane.directory = root
-        rightPane.rows.clear()
-        rightPane.rows.addAll(rows)
+        showRows(rows)
         rightPane.cursor = 0
         rightPane.summary = summarizeRows(rows)
         activePanel = Panel.RIGHT
@@ -5047,7 +5437,8 @@ open class MainActivity : Activity() {
         heading.tag = "commander-title"
         heading.gravity = Gravity.CENTER_VERTICAL or Gravity.START
         heading.setTextColor(headerTextColor)
-        panel.addView(heading, LinearLayout.LayoutParams(-1, dp(34)))
+        heading.setPadding(dp(4), 0, dp(4), 0)
+        panel.addView(heading, LinearLayout.LayoutParams(-2, dp(34)))
         return panel
     }
 
@@ -5119,7 +5510,14 @@ open class MainActivity : Activity() {
             if (view is android.view.ViewGroup) for (i in 0 until view.childCount) style(view.getChildAt(i))
         }
         style(panel)
-        panel.setBackgroundColor(background)
+        if (commanderSkin == null) {
+            // The dialog is a box with its title set into the top line, like the home panels.
+            panel.background = TermPanelDrawable(background, termLine(), max(1f, dpFloat(1f)), 0f, (panel.paddingTop + dp(17)).toFloat())
+            panel.findViewWithTag<TextView>("commander-title")?.apply {
+                setTextColor(termAccent())
+                setBackgroundColor(background)
+            }
+        } else panel.setBackgroundColor(background)
         return background
     }
 
@@ -5191,38 +5589,46 @@ open class MainActivity : Activity() {
     }
 
     private fun helpText(): String {
-        val browsing = if (compactLayout()) {
-            "Home shows search, categories, recent folders and storage. Browse returns to your last folder.\n" +
-                "Tap a folder to open it. Tap any part of the path bar to jump back; < goes up one folder.\n" +
-                "Tap a file to preview it; tap the preview or OPEN WITH to choose an app.\n" +
-                "Long-press to select, then tap more items. COPY, MOVE, TRASH, SHARE and ZIP appear at the bottom; EXTRACT for archives.\n" +
-                "Bottom bar: Browse, Places, Search and More on Home; Places, Search, Sort, New and More in folders.\n" +
-                "More holds File, Selection, View, Command, Options and Help."
+        val compact = compactLayout()
+        val browsing = if (compact) {
+            "Home shows recent folders, file types, storage, places and the newest files. The browse chip returns to your last folder.\n" +
+                "Tap a folder to open it. ‹ DIR goes up one folder; tap the path beside it to pick any folder above.\n" +
+                "Tap a file to preview it; tap a picture or OPEN WITH to choose an app. Archives open like folders.\n" +
+                "Long-press to mark, then tap more items. The chips change to copy, move, trash, share, zip and more; in an open archive to extract.\n" +
+                "Chips above the $ line: places, search, sort, new, command and settings. Swipe the row for the rest."
         } else {
             "The left pane lists folders: tap once to select, again to open it on the right.\n" +
                 "Tap right-pane items to open or preview them; long-press to mark them for batch actions.\n" +
+                "Tap any part of the path bar to jump back.\n" +
                 "Menus: Places, File, Command, Options and Sort. F1-F10 mirror the function bar."
         }
         return "Browsing:\n$browsing\n" +
             "\nPreviews:\n" +
-            "Images, video, audio and PDFs open in a floating window. Text shows line numbers; tap the $ line to toggle wrap.\n" +
+            "Images, video, audio and PDFs open in a floating window. Text shows line numbers; tap the $ cat line below it to toggle wrap.\n" +
             "Files inside archives can be previewed without extracting; EXTRACT asks where to put them.\n" +
             "\nSearch:\n" +
-            "Search by name or type: pdf, image, audio, archive, apk or folder.\n" +
+            (if (compact) "On Home, type at the $ line to search all storage. The search chip searches the open folder, or all storage on Home, and lists your earlier searches after the types.\n"
+            else "Command > Find file searches the open folder, Command > Search device all storage.\n") +
+            "Type part of a name, or a name and a type: report pdf. * stands for any name: * image. Types: image, video, audio, doc, archive, apk, folder or a file extension.\n" +
             "Add size>10M or size<500K for size limits, newer>7d or older>12h for dates.\n" +
             "Android keeps folders like Android/data off-limits, so they are never searched.\n" +
             "\nCommand line:\n" +
-            "Tap the $ line for file commands: cd, ls, pwd, find, open, preview, mkdir, rename, copy, move, trash, zip, extract, fav, recent, help.\n" +
+            "In a list, text typed at the $ line filters it by name.\n" +
+            "For file commands, " + (if (compact) "tap the command chip" else "choose Command > File commands") + " first: ${PROMPT_COMMANDS.joinToString()}.\n" +
             "From Re:T-UI Launcher: files, files -open <path>, files -search <name> [type], files -ls, files -share [file].\n" +
             "\nAppearance:\n" +
             "FM uses your Launcher colors by default, adjusted where needed so text stays readable.\n" +
-            "Options > Appearance switches to Re:TUI gray or one of the MC skins, and sets font and font scale.\n" +
+            (if (compact) "The settings chip" else "Options") + " > Appearance switches to Re:TUI gray or one of the MC skins, and sets font and font scale.\n" +
             "\nKeyboard:\n" +
-            "Up/Down move, Page Up/Down and Home/End jump, Enter opens, / opens the command line, F1-F10 run the function keys" +
-                (if (compactLayout()) "." else ", Left/Right or Tab switch pane.") + "\n" +
+            "Up/Down move, Page Up/Down and Home/End jump, Enter opens, / starts a command, " +
+                (if (compact) "F1 help, F2 selection, F3 view, F4 edit, F5 copy, F6 move, F7 new folder, F8 trash, F9 menus, F10 quit."
+                else "F1-F10 run the function keys, Left/Right or Tab switch pane.") + "\n" +
             "\nPrivacy:\n" +
             privacySummary()
     }
+
+    /** Where storage access sits: phones have the settings chip, the wide layout the File menu. */
+    private fun storageAccessMenu(): String = "${if (compactLayout()) "the settings chip" else "File"} › Storage access"
 
     /** Full-screen first-run setup in the terminal style: storage access, then a quick start. */
     private fun showSetup(step: Int, firstRun: Boolean = false) {
@@ -5237,7 +5643,7 @@ open class MainActivity : Activity() {
 
         val content = LinearLayout(this)
         content.orientation = LinearLayout.VERTICAL
-        val dim = withAlpha(outputTextColor, 140)
+        val dim = termDim()
         fun line(text: String, color: Int, bold: Boolean = false, top: Int = 14, sizeOffset: Int = 0) {
             // Plain TextView in the app font: the terminal cell renderer ignores line spacing on wrapped paragraphs.
             val view = TextView(this)
@@ -5255,7 +5661,7 @@ open class MainActivity : Activity() {
             line("// required · FM can't list your files without it", dim, top = 8)
             line("FM reads and manages files on your phone and SD card: browsing, previews, copy, move, ZIP and Trash. " +
                 "It doesn't upload anything, and Android still keeps folders like Android/data off-limits.", outputTextColor, top = 18)
-            line("You can change this any time in Android settings or from More › File › Storage access.", outputTextColor)
+            line("You can change this any time in Android settings or from ${storageAccessMenu()}.", outputTextColor)
             val status = LinearLayout(this)
             status.orientation = LinearLayout.HORIZONTAL
             status.addView(label("access: ", outputTextSizeSp, false).apply { setTextColor(dim) })
@@ -5265,11 +5671,13 @@ open class MainActivity : Activity() {
             content.addView(status, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(22) })
         } else {
             line("$ quick start", moduleTextColor, bold = true, sizeOffset = 2)
-            line("// tap a file to preview it · tap the preview to open with…", dim, top = 18)
+            val compact = compactLayout()
+            line("// tap a file to preview it · tap a picture to open with…", dim, top = 18)
             line("// long-press to select · then copy, move, zip, share or trash", dim)
-            line("// tap any part of the path bar to jump back", dim)
-            line("// home shows categories, recent folders and storage", dim)
-            line("// $ command line for power use · type `help`", dim)
+            line(if (compact) "// ‹ DIR goes up · tap the path for the folders above" else "// tap any part of the path bar to jump back", dim)
+            line("// home shows file types, recent folders and storage", dim)
+            line("// type at the $ line · searches on home, filters in a list", dim)
+            line("// file commands · ${if (compact) "command chip" else "Command › File commands"}, then `help`", dim)
             line("// from Re:T-UI Launcher: files · files -open <path> · files -search <name>", dim)
         }
         val scroll = ScrollView(this)
@@ -5400,7 +5808,7 @@ open class MainActivity : Activity() {
                 "Open selected with Android" to { withSelected("OPEN") { openFile(it) } },
                 "Share selected file" to { withSelected("SHARE") { shareFile(it) } },
                 "Empty trash" to { confirmEmptyTrash() },
-                "Refresh" to { reloadAll() },
+                "Refresh" to { refreshList() },
                 "Settings" to { appearanceReturnForm = null; showSettingsMenu() },
                 "Close FM" to { finish() }
             )
@@ -5501,7 +5909,7 @@ open class MainActivity : Activity() {
             "Places" to { showPlacesMenu() },
             "Recent folders" to { showRecentMenu() },
             "Background jobs" to { showOperationCenter() },
-            "File commands" to { promptCommand() },
+            "File commands" to { pushChip("command") },
             "Categories and storage" to { showHome() }
         ))
     }
@@ -5530,8 +5938,17 @@ open class MainActivity : Activity() {
         showActionMenu(
             "Settings",
             listOf(
-                "Trash cleanup: $value" to { showTrashRetentionMenu() },
                 "Appearance" to { showAppearanceMenu() },
+                "Trash cleanup: $value" to { showTrashRetentionMenu() },
+                "Hidden files: ${if (showHidden) "shown" else "hidden"}" to {
+                    showHidden = !showHidden
+                    themePrefs().edit().putBoolean("show_hidden", showHidden).apply()
+                    selectedPaths.clear()
+                    reloadAll()
+                },
+                "Storage access" to { ensureStorageAccess(userInitiated = true) },
+                "Add provider folder" to { pickProviderRoot() },
+                "Help" to { showHelpPopup() },
                 "Rate on Google Play" to { openPlayListing() },
                 "Send feedback" to { openExternal(Uri.parse(FEEDBACK_URL), null, "Feedback") },
                 "Privacy" to { showOutput("PRIVACY", "${privacySummary()}\n\nPolicy:\n$PRIVACY_URL") }
@@ -5567,6 +5984,7 @@ open class MainActivity : Activity() {
         items += "Accept frames from Launcher: ${if (acceptFrames) "On" else "Off"}" to {
             toggleLauncherFrames(acceptFrames)
         }
+        items += "File type colors: ${typeColorModeLabel()}" to { showTypeColorMenu() }
         items += "Font: ${currentFontModeLabel()}" to { showFontMenu() }
         items += "Font scale: ${fontScaleLabel(fontScaleOffsetSp)}" to { showFontScaleMenu() }
         showActionMenu("Appearance", items)
@@ -5626,8 +6044,12 @@ open class MainActivity : Activity() {
                 ?: if (launcher) "Launcher colors\nAdjusted for readability" else "Re:TUI gray\nCurrent compact palette"
             val prefs = themePrefs()
             fun stored(key: String, fallback: Int) = if (prefs.contains(key)) prefs.getInt(key, fallback) else fallback
-            val launcherBase = stored(RetuiVisualContract.OUTPUT_BG, Color.rgb(55, 55, 55))
-            val launcherSelection = Readability.separate(stored(RetuiVisualContract.SELECTION_BG, Color.rgb(0, 96, 96)), launcherBase, 1.6)
+            val launcherBase = Readability.flatten(
+                stored(RetuiVisualContract.OUTPUT_BG, Color.rgb(55, 55, 55)), stored(RetuiVisualContract.TERMINAL_BG, 0), stored(RetuiVisualContract.BG, 0)
+            )
+            val launcherSelection = Readability.separate(
+                Readability.flatten(stored(RetuiVisualContract.SELECTION_BG, Color.rgb(0, 96, 96)), launcherBase), launcherBase, 1.6
+            )
             val core = skin?.style("core")?.displayed ?: if (launcher) CommanderStyle(
                 Readability.ensureContrast(stored(RetuiVisualContract.OUTPUT_TEXT, Color.rgb(210, 210, 210)), launcherBase, Readability.BODY_TEXT), launcherBase
             ) else CommanderStyle(Color.rgb(210, 210, 210), Color.rgb(55, 55, 55))
@@ -5719,7 +6141,41 @@ open class MainActivity : Activity() {
             else view.paintFlags and Paint.UNDERLINE_TEXT_FLAG.inv()
     }
 
-    private fun showThemeColorEditor(binding: ThemeColorBinding) {
+    private fun typeColorModeLabel(): String =
+        if (themePrefs().getString(PREF_TYPE_COLOR_MODE, TYPE_COLORS_THEME) == TYPE_COLORS_MONO) "Mono" else "Theme"
+
+    /** Icon colours per file type: Theme derives them from the current colours, Mono keeps one ink; each type can be overridden. */
+    private fun showTypeColorMenu() {
+        val prefs = themePrefs()
+        val mono = prefs.getString(PREF_TYPE_COLOR_MODE, TYPE_COLORS_THEME) == TYPE_COLORS_MONO
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+        items += "Mode: ${typeColorModeLabel()}" to {
+            prefs.edit().putString(PREF_TYPE_COLOR_MODE, if (mono) TYPE_COLORS_THEME else TYPE_COLORS_MONO).apply()
+            refreshThemeUi()
+            showTypeColorMenu()
+        }
+        val swatches = HashMap<Int, Int>()
+        FileKind.values().forEach { kind ->
+            val key = PREF_TYPE_COLOR_PREFIX + kind.name
+            val custom = prefs.contains(key)
+            val current = if (custom) prefs.getInt(key, fileTextColor) else themeTypeColor(kind) ?: fileTextColor
+            swatches[items.size] = if (mono) fileTextColor else current
+            val value = if (custom) colorHex(current) else "theme"
+            items += "${kind.label}: $value" to {
+                showThemeColorEditor(ThemeColorBinding(kind.label, key, { current }) { color ->
+                    prefs.edit().putInt(key, color).apply()
+                }, saveAsThemeOverride = false)
+            }
+        }
+        items += "Reset type colors to theme" to {
+            prefs.edit().apply { FileKind.values().forEach { remove(PREF_TYPE_COLOR_PREFIX + it.name) } }.apply()
+            refreshThemeUi()
+            showTypeColorMenu()
+        }
+        showActionMenu("File type colors", items, swatches)
+    }
+
+    private fun showThemeColorEditor(binding: ThemeColorBinding, saveAsThemeOverride: Boolean = true) {
         var color = binding.get()
         val panel = dialogPanel(binding.label)
         val swatch = View(this)
@@ -5781,7 +6237,7 @@ open class MainActivity : Activity() {
                 return@addDialogButton
             }
             binding.set(parsed)
-            saveThemeColorOverride()
+            if (saveAsThemeOverride) saveThemeColorOverride()
             dialog.dismiss()
             refreshThemeUi()
         }
@@ -5993,7 +6449,7 @@ open class MainActivity : Activity() {
                 "Show right-pane path" to { showOutput("PWD", rightPane.directory.absolutePath) },
                 "Focus left pane" to { switchPanel(Panel.LEFT) },
                 "Focus right pane" to { switchPanel(Panel.RIGHT) },
-                "Refresh" to { reloadAll() }
+                "Refresh" to { refreshList() }
             )
         )
     }
@@ -6082,7 +6538,8 @@ open class MainActivity : Activity() {
         )
     }
 
-    private fun showActionMenu(title: String, items: List<Pair<String, () -> Unit>>) {
+    /** [swatches] puts a small colour square before an item's text, by item index. */
+    private fun showActionMenu(title: String, items: List<Pair<String, () -> Unit>>, swatches: Map<Int, Int> = emptyMap()) {
         if (items.isEmpty()) {
             showOutput(title, "No actions available")
             return
@@ -6091,7 +6548,8 @@ open class MainActivity : Activity() {
         panel.tag = if (title in setOf("Places", "File", "Command", "Options", "Sort order", "Menus")) "menu" else "popupmenu"
 
         lateinit var dialog: PaneDialog
-        for ((text, action) in items) {
+        for ((index, item) in items.withIndex()) {
+            val (text, action) = item
             val row = label(text, max(11, outputTextSizeSp - 1), true)
             row.setSingleLine(false)
             row.maxLines = 2
@@ -6106,7 +6564,21 @@ open class MainActivity : Activity() {
             }
             val params = LinearLayout.LayoutParams(-1, dp(48))
             params.topMargin = dp(4)
-            panel.addView(row, params)
+            val swatch = swatches[index]
+            if (swatch == null) {
+                panel.addView(row, params)
+                continue
+            }
+            // The terminal label draws its own text only, and dialog styling recolours every TextView,
+            // so the swatch is a plain coloured square beside the label.
+            val line = LinearLayout(this)
+            line.orientation = LinearLayout.HORIZONTAL
+            line.gravity = Gravity.CENTER_VERTICAL
+            line.setOnClickListener { row.performClick() }
+            line.addView(View(this).apply { background = ColorDrawable(swatch or 0xff000000.toInt()) },
+                LinearLayout.LayoutParams(dp(12), dp(12)).apply { leftMargin = dp(8) })
+            line.addView(row, LinearLayout.LayoutParams(0, -1, 1f))
+            panel.addView(line, params)
         }
 
         val close = dialogButtonRow()
@@ -6171,19 +6643,72 @@ open class MainActivity : Activity() {
         if (marked) return skin.style("core", if (cursor) "markselect" else "marked").displayed
         if (cursor) return skin.style("core", "selected").displayed
         val ext = entry.label.substringAfterLast('.', "").lowercase(Locale.US)
+        val kind = fileKind(entry.label, entry.isDirectory)
         val role = when {
-            entry.isDirectory -> "directory"
-            ext in ARCHIVE_EXTENSIONS -> "archive"
-            ext in IMAGE_EXTENSIONS -> "graph"
-            ext in VIDEO_EXTENSIONS || ext in AUDIO_EXTENSIONS -> "media"
-            ext in setOf("c", "h", "cpp", "hpp", "kt", "java", "py", "js", "ts", "sh", "lua", "rs", "go", "xml", "json", "yaml", "yml") -> "source"
+            kind == FileKind.FOLDER -> kind.skinRole
             ext in setOf("db", "sqlite", "sql") -> "database"
             ext in setOf("tmp", "bak", "old") -> "temp"
-            ext in DOCUMENT_EXTENSIONS -> "doc"
+            kind == FileKind.APK -> "_default_"
+            kind != FileKind.OTHER -> kind.skinRole
             entry.file?.canExecute() == true -> "executable"
             else -> "_default_"
         }
         return skin.style("filehighlight", role).displayed
+    }
+
+    /** Icon colour for a file type, or null to keep the row's own text colour (Mono, or "Other" without an override). */
+    private fun typeIconColor(name: String, directory: Boolean): Int? = typeIconColor(fileKind(name, directory))
+
+    private fun typeIconColor(kind: FileKind): Int? {
+        val prefs = themePrefs()
+        if (prefs.getString(PREF_TYPE_COLOR_MODE, TYPE_COLORS_THEME) == TYPE_COLORS_MONO) return null
+        val key = PREF_TYPE_COLOR_PREFIX + kind.name
+        if (prefs.contains(key)) return prefs.getInt(key, fileTextColor)
+        return themeTypeColor(kind)
+    }
+
+    /**
+     * Derives a type colour from the current theme: folders take the theme's own directory or accent colour when it
+     * differs from the text colour; other types keep a fixed hue at the brightness and saturation of the theme text.
+     */
+    private fun themeTypeColor(kind: FileKind): Int? {
+        role(kind.contractKey)?.let { return it }
+        if (kind == FileKind.OTHER) return null
+        val base = outputPanelColor or 0xff000000.toInt()
+        if (kind == FileKind.FOLDER) {
+            listOf(directoryTextColor, inputTextColor).firstOrNull { (it or 0xff000000.toInt()) != (fileTextColor or 0xff000000.toInt()) }
+                ?.let { return Readability.ensureContrast(it or 0xff000000.toInt(), base, Readability.TEXT) }
+        }
+        return themeTint(kind.hue)
+    }
+
+    /** A colour at [hue] with the brightness and saturation of the theme text, readable on the page. */
+    private fun themeTint(hue: Float): Int {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(fileTextColor, hsv)
+        val tint = Color.HSVToColor(floatArrayOf(hue, hsv[1].coerceIn(0.45f, 0.7f), hsv[2].coerceIn(0.75f, 1f)))
+        return Readability.ensureContrast(tint, termPaper(), Readability.TEXT)
+    }
+
+    private fun typedGlyph(glyph: String, kind: FileKind): TextView =
+        termGlyph(glyph).apply { typeIconColor(kind)?.let(::setTextColor) }
+
+    private fun trashColor(): Int = if (themePrefs().getString(PREF_TYPE_COLOR_MODE, TYPE_COLORS_THEME) == TYPE_COLORS_MONO) termInk() else themeTint(355f)
+
+    private fun categoryKind(label: String): FileKind = when (label) {
+        "Images" -> FileKind.IMAGE
+        "Videos", "Audio" -> FileKind.MEDIA
+        "Documents" -> FileKind.DOC
+        "APKs" -> FileKind.APK
+        "Archives" -> FileKind.ARCHIVE
+        else -> FileKind.OTHER
+    }
+
+    private fun placeKind(label: String): FileKind = when (label.lowercase(Locale.US)) {
+        "documents" -> FileKind.DOC
+        "pictures", "dcim", "camera", "screenshots" -> FileKind.IMAGE
+        "music", "movies", "videos" -> FileKind.MEDIA
+        else -> FileKind.FOLDER
     }
 
     private fun iconColor(selected: Boolean): Int {
@@ -6453,6 +6978,7 @@ open class MainActivity : Activity() {
             localCrtVignette()
         )
         applyThemePayload(intent)
+        loadRoleColors(prefs, intent)
         if (shouldUseLauncherFontFallback && applyLauncherFontFallback()) {
             prefs.edit()
                 .putString(RetuiVisualContract.FONT_PATH, appFontPath)
@@ -6461,6 +6987,7 @@ open class MainActivity : Activity() {
         }
         if (RetuiVisualContract.hasVisualPayload(intent)) saveThemePayload(prefs, intent)
         applyStoredThemeColorOverride(prefs)
+        flattenSurfaces()
         applyLocalFontOverride(prefs)
         appTypeface = resolveTypeface()
         launcherPanelColor = modulePanelColor
@@ -6482,6 +7009,18 @@ open class MainActivity : Activity() {
             moduleButtonTextColor = color
         }
         applyCommanderPalette()
+    }
+
+    /**
+     * A surface sent clear or half clear shows what lies below it, as it does in Launcher, instead of turning black
+     * or vanishing. Runs after the received values are saved, so the saved ones stay as Launcher sent them.
+     */
+    private fun flattenSurfaces() {
+        outputPanelColor = Readability.flatten(outputPanelColor, panelColor, bgColor)
+        headerPanelColor = Readability.flatten(headerPanelColor, outputPanelColor)
+        moduleButtonBgColor = Readability.flatten(moduleButtonBgColor, outputPanelColor)
+        inputBgColor = Readability.flatten(inputBgColor, outputPanelColor)
+        selectionBgColor = Readability.flatten(selectionBgColor, outputPanelColor)
     }
 
     private fun applyCommanderPalette() {
@@ -7154,7 +7693,8 @@ open class MainActivity : Activity() {
     private data class JobStatus(val completed: Int, val total: Int, val message: String, val completedBytes: Long, val totalBytes: Long)
 
     /** Square panel with one cut corner, like the Launcher home's TERM panels. */
-    private class TermPanelDrawable(fill: Int, line: Int, strokePx: Float, private val cutPx: Float) : Drawable() {
+    private class TermPanelDrawable(fill: Int, line: Int, strokePx: Float, private val cutPx: Float,
+        private val legendPx: Float = 0f) : Drawable() {
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = fill }
         private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -7169,7 +7709,7 @@ open class MainActivity : Activity() {
             if (b.isEmpty) return
             val half = linePaint.strokeWidth / 2f
             val left = b.left + half
-            val top = b.top + half
+            val top = b.top + half + legendPx
             val right = b.right - half
             val bottom = b.bottom - half
             val cut = min(cutPx, min(b.width(), b.height()) / 3f)
@@ -7357,7 +7897,7 @@ open class MainActivity : Activity() {
         private const val FEEDBACK_URL = "https://github.com/DvilSpawn/Re-TUI-FM/issues/new"
         private const val PRIVACY_URL = "https://github.com/DvilSpawn/Re-TUI-FM/blob/master/docs/privacy.html"
         private const val FILE_ROW_HEIGHT_DP = 32
-        private const val TERM_ROW_DP = 30
+        private const val TERM_ROW_DP = 26
         private const val TERM_MARK_DP = 18
         private const val TERM_ICON_DP = 22
         private const val TERM_SIZE_DP = 64
@@ -7375,9 +7915,29 @@ open class MainActivity : Activity() {
         private val PREVIEW_KEY = Regex("^\\s*([A-Za-z_][\\w.\\-]*)\\s*[=:]")
         private const val ARCHIVE_PREVIEW_MAX_BYTES = 64L * 1024 * 1024
         private val QUICK_PREVIEW_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "avif") +
-            setOf("mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v", "mp3", "wav", "flac", "m4a", "ogg", "opus", "aac", "pdf")
+            setOf("mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v", "mp3", "wav", "flac", "m4a", "ogg", "opus", "aac", "pdf") +
+            setOf("apk")
         private val ARCHIVE_EXTENSIONS = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "jar")
+        private val BACKUP_EXTENSIONS = setOf("bak", "old", "backup")
+        private val FONT_EXTENSIONS = setOf("ttf", "otf", "woff", "woff2")
+        private val APK_EXTENSIONS = setOf("apk", "apks", "xapk")
+        private val CODE_EXTENSIONS = setOf("c", "h", "cpp", "hpp", "kt", "kts", "java", "py", "js", "ts", "sh", "lua", "rs", "go", "zig",
+            "xml", "json", "yaml", "yml", "toml", "html", "css", "gradle", "sql")
+        private val TEXT_EXTENSIONS = setOf("log", "ini", "cfg", "conf", "properties", "srt", "tsv", "epub", "ods", "odp")
+        private val TEXT_FILE_NAMES = setOf("license", "readme", "changelog", "notice", "copying", "authors")
+        private val KIND_ARCHIVE_EXTENSIONS = ARCHIVE_EXTENSIONS + setOf("tgz", "zst", "mcpack", "mcaddon")
+        private val KIND_IMAGE_EXTENSIONS = IMAGE_EXTENSIONS + setOf("dng", "raw")
+        private val KIND_MEDIA_EXTENSIONS = VIDEO_EXTENSIONS + AUDIO_EXTENSIONS + setOf("amr", "mid")
+        private const val PREF_TYPE_COLOR_MODE = "theme.typeColors.mode"
+        private const val PREF_TYPE_COLOR_PREFIX = "theme.typeColors."
+        private const val TYPE_COLORS_THEME = "theme"
+        private const val PREF_ROLE_PREFIX = "theme.role."
+        private const val TYPE_COLORS_MONO = "mono"
         private val DIRECTORY_TYPE_TOKENS = setOf("dir", "dirs", "directory", "directories", "folder", "folders")
+        private val PROMPT_COMMANDS = listOf("cd", "find", "open", "preview", "mkdir", "rename", "copy", "move", "trash", "zip", "extract", "fav", "recent", "refresh", "ls", "pwd", "help")
+        private val SEARCH_CHIP_TYPES = listOf("image", "video", "audio", "doc", "archive", "apk")
+        private val SEARCH_CHIP_SIZES = linkedMapOf(">1MB" to "size>1M", ">10MB" to "size>10M", ">100MB" to "size>100M", ">1GB" to "size>1G")
+        private val SEARCH_CHIP_TIMES = linkedMapOf("today" to "newer>1d", "week" to "newer>7d", "month" to "newer>30d", "year" to "newer>365d")
         private val SEARCH_TYPE_TOKENS = setOf(
             "image", "images", "img", "photo", "photos",
             "video", "videos", "movie", "movies",

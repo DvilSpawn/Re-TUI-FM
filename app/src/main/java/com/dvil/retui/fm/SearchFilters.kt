@@ -25,6 +25,12 @@ internal fun parseSearchFilters(parts: List<String>, now: Long): SearchFilters {
     return SearchFilters(terms, minBytes, maxBytes, modifiedAfter, modifiedBefore)
 }
 
+/** Earlier searches, newest first, one per line. */
+internal fun readSearches(stored: String): List<String> = stored.lines().map(String::trim).filter(String::isNotEmpty)
+
+internal fun addSearch(past: List<String>, query: String): List<String> =
+    (listOf(query) + past.filterNot { it == query }).take(10)
+
 private fun parseSize(value: String): Long? {
     val match = Regex("^(\\d+(?:\\.\\d+)?)([KMG]?)B?$", RegexOption.IGNORE_CASE).matchEntire(value) ?: return null
     val multiplier = when (match.groupValues[2].uppercase()) { "K" -> 1024L; "M" -> 1024L * 1024L; "G" -> 1024L * 1024L * 1024L; else -> 1L }

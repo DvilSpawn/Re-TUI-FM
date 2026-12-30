@@ -30,6 +30,11 @@ internal object Readability {
         return (max(first, second) + 0.05) / (min(first, second) + 0.05)
     }
 
+    /** The opaque colour that shows where [layers] lie on each other, topmost first. Below a clear stack it is black. */
+    fun flatten(vararg layers: Int): Int = layers.reversed().fold(BLACK) { below, color ->
+        blend(below, color or BLACK, (color ushr 24) / 255.0)
+    }
+
     /** Returns [foreground] moved toward white or black until it reaches [minimum] against [background]. */
     fun ensureContrast(foreground: Int, background: Int, minimum: Double): Int {
         if (contrast(foreground, background) >= minimum) return foreground
@@ -43,6 +48,10 @@ internal object Readability {
         val target = if (luminance(base) < 0.18) WHITE else BLACK
         return blendUntil(surface, target) { contrast(it, base) >= minimum }
     }
+
+    /** Returns [surface] thinned toward [base] until it stands at most [maximum] from it; quieter surfaces stay. */
+    fun soften(surface: Int, base: Int, maximum: Double): Int =
+        if (contrast(surface, base) <= maximum) surface else blendUntil(surface, base) { contrast(it, base) <= maximum }
 
     private fun blendUntil(color: Int, target: Int, accept: (Int) -> Boolean): Int {
         var low = 0.0

@@ -92,7 +92,7 @@ internal class FloatingFilesPanel(context: Context, private val host: FrameLayou
         preferred = base
         val expanded = fullscreen()
         grips.forEach { it.visibility = if (expanded) View.GONE else View.VISIBLE }
-        val margins = if (expanded) intArrayOf(0, dp(14), 0, 0) else IntArray(4) { dp(24) }
+        val margins = if (expanded) IntArray(4) else IntArray(4) { dp(24) }
         val params = content.layoutParams as LayoutParams
         if (listOf(params.leftMargin, params.topMargin, params.rightMargin, params.bottomMargin) != margins.toList()) {
             params.setMargins(margins[0], margins[1], margins[2], margins[3])

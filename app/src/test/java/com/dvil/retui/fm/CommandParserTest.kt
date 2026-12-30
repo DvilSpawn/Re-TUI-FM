@@ -17,6 +17,11 @@ class CommandParserTest {
         assertEquals(FmCommand.Help, CommandParser.parse("help").getOrThrow())
     }
 
+    @Test fun refreshTakesNoArguments() {
+        assertEquals(FmCommand.Refresh, CommandParser.parse("refresh").getOrThrow())
+        assertTrue(CommandParser.parse("refresh now").isFailure)
+    }
+
     @Test fun rejectsShellSyntaxAndMalformedCommands() {
         assertTrue(CommandParser.parse("trash a; rm -rf /").isFailure)
         assertTrue(CommandParser.parse("rename only-one-name").isFailure)

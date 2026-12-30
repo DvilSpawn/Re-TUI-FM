@@ -1,6 +1,6 @@
 # Re:TUI-FM
 
-Re:TUI-FM is a standalone Android file manager for Re:T-UI Launcher. It provides a terminal-style file browser with command input, path suggestions, guarded file operations, previews, favorites, and a Re:T-UI-themed cyberdeck interface.
+Re:TUI-FM is a standalone Android file manager for Re:T-UI Launcher. It provides a terminal-style file browser with command input, suggestion chips, guarded file operations, previews, favorites, and a Re:T-UI-themed cyberdeck interface.
 
 ## Why this exists
 
@@ -10,19 +10,21 @@ Re:TUI-FM is a standalone Android file manager for Re:T-UI Launcher. It provides
 
 ## Features
 
-- Home page with search, file categories, recent folders, storage roots and Recently deleted.
-- Phones and narrow windows use one file list with a tappable path bar and a bottom action bar; wide screens keep the two-pane Midnight Commander layout.
+- Home page with recent folders, file types, storage, places (Trash included) and the newest files.
+- Phones and narrow windows use one file list with action chips above a `$` line; wide screens keep the two-pane Midnight Commander layout.
 - Two-step setup inside the FM window: storage access, then a quick start.
-- Floating preview window for images, video, audio, PDFs and text (line numbers, wrap toggle). Tap the preview to choose an app.
+- Floating preview window for images, video, audio, PDFs, text (line numbers, wrap toggle) and APKs (icon, name and version, with INSTALL). Tap a picture or OPEN WITH to choose an app.
 - Archives (ZIP, JAR, RAR, 7z, TAR, tar.gz/bz2/xz) open as folders; entries can be previewed without extracting, and extraction asks where to put them.
-- Search by name, wildcard or type, with `size>10M`, `size<500K`, `newer>7d` and `older>12h` filters.
+- The `$` line searches all storage on Home and filters the open list by name everywhere else.
+- Search by name, wildcard or type, with a history of earlier searches, and with `size>10M`, `size<500K`, `newer>7d` and `older>12h` filters.
 - Inline text editing for small text-like files.
 - Guarded trash flow through `.retui-trash`, with restore and optional automatic cleanup.
 - Long-press multi-selection for batch copy, move, trash, share, ZIP and extract.
 - Copy/move progress, cancellation, and per-transfer conflict choices: keep both, replace, or skip.
 - Folder bookmarks through Places; rename with collision protection; properties and recursive folder size.
 - Name/date/size/type sorting and a saved hidden-files toggle.
-- A guarded `$` command line (`help` lists the commands); shell syntax is rejected.
+- File icons colored by type, from the theme or picked per type.
+- Guarded file commands on the `$` line, after the **command** chip (**Command > File commands** in the two-pane layout); `help` lists them and shell syntax is rejected.
 - Launcher colors by default, adjusted for readable contrast; Re:TUI gray and 41 bundled MC skins are optional.
 - Re:T-UI visual handoff through launch extras for colors, fonts, margins, wallpaper, frames and CRT styling.
 - IME, navigation bar, status bar, and display-cutout handling through AndroidX window insets.
@@ -51,7 +53,7 @@ Intent extras:
 
 ## Multi-select
 
-Long-press a file or folder to begin selection, then tap more items to toggle them. `COPY` changes the bar to `PASTE`; navigate to the destination folder, tap `PASTE`, and confirm that directory. The other selection actions are `MOVE`, `TRASH`, `SHARE`, `ZIP`, `EXTRACT` for archives, and `X` to clear. Back exits active selection before navigating, while a pending copy remains available as you browse.
+Long-press a file or folder to begin selection, then tap more items to toggle them. `COPY` changes the bar to `PASTE`; navigate to the destination folder, tap `PASTE`, and confirm that directory. `MOVE` works the same way with `MOVE HERE`. The other selection actions are `TRASH`, `SHARE`, `ZIP`, and `X` to clear; an open archive offers `EXTRACT`. Phones show the actions as chips and add rename, duplicate, open with, properties, all and invert. Back exits active selection before navigating, while a pending copy remains available as you browse.
 
 ## Permissions
 
@@ -61,7 +63,7 @@ Re:TUI-FM is designed for local file navigation and requests broad storage acces
 - `READ_EXTERNAL_STORAGE` and `WRITE_EXTERNAL_STORAGE` on Android 8–10, with legacy storage enabled on Android 10
 - `REQUEST_INSTALL_PACKAGES` so a user can open a local APK and hand it to an installer they choose
 
-Setup asks for access on first run. Afterwards, use **More > File > Storage access** (**File > Storage access** in the two-pane layout) to grant access or reopen Android settings after a permanent denial. Android 11+ still restricts protected folders even with All files access.
+Setup asks for access on first run. Afterwards, use the **settings** chip, then **Storage access** (**File > Storage access** in the two-pane layout) to grant access or reopen Android settings after a permanent denial. Android 11+ still restricts protected folders even with All files access.
 
 ## Building
 
